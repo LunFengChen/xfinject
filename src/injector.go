@@ -25,14 +25,50 @@ const (
 	// __loader_dlopen of one payload to complete after we open its gate.
 	dlopenTimeout = 10 * time.Second
 	// stageDoneTimeout: time we'll wait for the stage to write its final
-	// status=3 (about-to-RET) marker so we know the RWX page is no longer
-	// executing before we tear down the soinfo / hide the VMA.
+	// status=3 (about-to-RET) marker so we know stage code is no longer
+	// executing before we tear down the soinfo / hide the VMAs.
 	stageDoneTimeout = 1 * time.Second
 	// pollInterval: cadence of the deadline-bounded polling loops.  2 ms is
 	// short enough to barely add latency to a 200 ms total, cheap enough that
 	// 500 polls/sec of single-pid /proc/mem reads is invisible CPU.
 	pollInterval = 2 * time.Millisecond
 )
+
+const (
+	stageHandleSlot = 0
+	stagePidSlot    = 8
+	stageStatusSlot = 16
+	stageGateSlot   = 24
+	stageLoadedSlot = 32
+	stageCodeSlot   = 40
+	stageMagicSlot  = 48
+
+	stageMailboxMagic = 0x5846494e4a454354
+
+	stageStatusReady        = 1
+	stageStatusProcessNamed = 2
+	stageStatusDone         = 3
+
+	stageGateReject  = 0
+	stageGateRestore = 1
+	stageGateAccept  = 2
+)
+
+type TrapStrategy int
+
+const (
+	TrapStrategyJniSetArgV0 TrapStrategy = iota
+	TrapStrategyDirectStageCave
+)
+
+func (s TrapStrategy) String() string {
+	switch s {
+	case TrapStrategyDirectStageCave:
+		return "direct-stage-cave"
+	default:
+		return "jni-setArgV0"
+	}
+}
 
 func uint64Bytes(v uint64) []byte {
 	b := make([]byte, 8)
@@ -56,12 +92,78 @@ func discardTrapPageBestEffort(pid int, addr uint64, size int, reason string, at
 		append(logAttrs, "reason", reason, "error", err)...)
 }
 
+func stageCodeMappedFromPath(ranges []MapRange, stageCodeAddr uint64, stagePath string) bool {
+	if stageCodeAddr == 0 {
+		return false
+	}
+	for _, r := range ranges {
+		if stageCodeAddr < r.Start || stageCodeAddr >= r.End {
+			continue
+		}
+		if !strings.Contains(r.Perms, "x") {
+			continue
+		}
+		// The current stub maps the stage from the app sandbox as executable code.
+		// Some development builds used an anonymous executable fallback, so keep
+		// both matches valid. The mailbox pid/status/magic check is the identity
+		// proof; accepting this keeps the setArgV0 timing generic without
+		// app-specific linker-delay hacks.
+		return (stagePath != "" && sameAndroidDataPath(r.Path, stagePath)) ||
+			isAnonymousMapPath(r.Path) ||
+			strings.Contains(r.Path, "libandroid_runtime.so")
+	}
+	return false
+}
+
+func isAnonymousMapPath(path string) bool {
+	return path == "" || strings.HasPrefix(path, "[anon:") || strings.HasPrefix(path, "[anon_shmem:")
+}
+
+func sameAndroidDataPath(a, b string) bool {
+	if a == b {
+		return true
+	}
+	normalize := func(s string) string {
+		if rest, ok := strings.CutPrefix(s, "/data/user/0/"); ok {
+			return "/data/data/" + rest
+		}
+		return s
+	}
+	return normalize(a) == normalize(b)
+}
+
+func procStatusUID(pid int) (int, bool) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "Uid:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return 0, false
+		}
+		var uid int
+		if _, err := fmt.Sscanf(fields[1], "%d", &uid); err != nil {
+			return 0, false
+		}
+		return uid, true
+	}
+	return 0, false
+}
+
+func processNameMatchesPackage(argv0, pkgName string) bool {
+	return argv0 == pkgName || strings.HasPrefix(argv0, pkgName+":")
+}
+
 // RunInjector orchestrates the stub-and-stage injection:
-//   - patches a 428-byte stub at zygote's setArgV0;
-//   - on the first matching fork, the stub mmaps the stage from a file and
-//     branches to it;
-//   - the stage announces itself via a mailbox at a fixed offset inside its
-//     own anonymous RWX mapping, then spins;
+//   - patches a 368-byte stub at zygote's setArgV0;
+//   - unrelated forks tail-call the real setArgV0 unchanged;
+//   - on the first matching fork, the stub creates a RW mailbox, maps the stage
+//     file RX and branches to it with x16 = mailbox;
+//   - the stage announces itself via that mailbox, then spins;
 //   - the injector restores the child's setArgV0 page, releases the spin, then
 //     gates each payload in libPaths (in order): it waits for that payload's
 //     dlopen to complete and acks so the stage advances to the next. Once every
@@ -71,9 +173,9 @@ func discardTrapPageBestEffort(pid int, addr uint64, size int, reason string, at
 // libPaths are loaded in the given order into the single trapped child.
 // apiLevel selects the right soinfo struct offsets for the running Android
 // version (resolved at startup via getprop ro.build.version.sdk).
-func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity string, apiLevel int, launchActivity bool, waitTimeout time.Duration, autostartSymbol, autostartArg string) (int, error) {
+func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity string, apiLevel int, launchActivity bool, waitTimeout time.Duration, autostartSymbol, autostartArg string, stageMode StubStageMode, trapStrategy TrapStrategy) (int, error) {
 	startedAt := time.Now()
-	logger.Info("stage injector start", "package", pkgName, "api", apiLevel)
+	logger.Info("stage injector start", "package", pkgName, "api", apiLevel, "trap", trapStrategy.String())
 
 	targetUID := GetAppUID(pkgName)
 	if targetUID <= 0 {
@@ -93,50 +195,96 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 	}
 
 	const libAndroidPath = "/system/lib64/libandroid_runtime.so"
-	const trapSymbol = "_Z27android_os_Process_setArgV0P7_JNIEnvP8_jobjectP8_jstring"
+	const jniSetArgV0Symbol = "_Z27android_os_Process_setArgV0P7_JNIEnvP8_jobjectP8_jstring"
+	const directStageCaveSymbol = "_ZN7android14AndroidRuntime7startVmEPP7_JavaVMPP7_JNIEnvbb"
 
-	setArgV0Addr, err := FindSymbolAddress(zygotePid, libAndroidPath, "libandroid_runtime.so", trapSymbol)
-	if err != nil {
-		return 0, fmt.Errorf("resolve trap symbol: %w", err)
+	trapSymbol := jniSetArgV0Symbol
+	codeSymbol := jniSetArgV0Symbol
+	trapPatchSize := CUSTOM_TRAP_SIZE
+	codePatchSize := CUSTOM_TRAP_SIZE
+	if trapStrategy == TrapStrategyDirectStageCave {
+		codeSymbol = directStageCaveSymbol
+		codePatchSize = DLOPEN_STAGE_SIZE
 	}
-	logger.Debug("resolved symbol", "symbol", "setArgV0", "addr", setArgV0Addr, "path", libAndroidPath)
 
-	// Read the pristine bytes from disk and compare against zygote's in-mem
-	// copy.  If they differ, a prior failed run left our stub in place —
-	// restore from disk before doing anything else, otherwise every fork
-	// will hit the stale trap and loop in _orig.
-	setArgV0Off, err := FindSymbolOffset(libAndroidPath, trapSymbol)
+	trapAddr, err := FindSymbolAddress(zygotePid, libAndroidPath, "libandroid_runtime.so", trapSymbol)
 	if err != nil {
-		return 0, fmt.Errorf("resolve trap symbol offset: %w", err)
+		return 0, fmt.Errorf("resolve trap symbol %s: %w", trapSymbol, err)
 	}
+	codeAddr, err := FindSymbolAddress(zygotePid, libAndroidPath, "libandroid_runtime.so", codeSymbol)
+	if err != nil {
+		return 0, fmt.Errorf("resolve stub code symbol %s: %w", codeSymbol, err)
+	}
+	logger.Debug("resolved symbol", "symbol", trapSymbol, "addr", trapAddr, "path", libAndroidPath, "code_symbol", codeSymbol, "code_addr", codeAddr)
+
 	libAndroidBytes, err := os.ReadFile(libAndroidPath)
 	if err != nil {
 		return 0, fmt.Errorf("read %s: %w", libAndroidPath, err)
 	}
-	if int(setArgV0Off)+CUSTOM_TRAP_SIZE > len(libAndroidBytes) {
-		return 0, fmt.Errorf("trap offset %d+%d exceeds %s size %d",
-			setArgV0Off, CUSTOM_TRAP_SIZE, libAndroidPath, len(libAndroidBytes))
-	}
-	diskBytes := libAndroidBytes[setArgV0Off : int(setArgV0Off)+CUSTOM_TRAP_SIZE]
 
-	origBackup, err := ReadMem(zygotePid, setArgV0Addr, CUSTOM_TRAP_SIZE)
-	if err != nil || len(origBackup) != CUSTOM_TRAP_SIZE {
-		return 0, fmt.Errorf("read trap bytes: len=%d err=%w", len(origBackup), err)
+	trapOff, err := FindSymbolOffset(libAndroidPath, trapSymbol)
+	if err != nil {
+		return 0, fmt.Errorf("resolve trap symbol offset: %w", err)
 	}
-	if !bytes.Equal(origBackup, diskBytes) {
-		logger.Warn("zygote setArgV0 differs from on-disk; self-healing before injection",
-			"addr", setArgV0Addr, "size", CUSTOM_TRAP_SIZE)
-		if err := WriteMem(zygotePid, setArgV0Addr, diskBytes); err != nil {
+	if trapSize, err := FindSymbolSize(libAndroidPath, trapSymbol); err == nil && trapSize > 0 && trapSize < uint64(trapPatchSize) {
+		return 0, fmt.Errorf("trap patch size %d exceeds symbol %s size %d in %s", trapPatchSize, trapSymbol, trapSize, libAndroidPath)
+	}
+	codeOff, err := FindSymbolOffset(libAndroidPath, codeSymbol)
+	if err != nil {
+		return 0, fmt.Errorf("resolve code symbol offset: %w", err)
+	}
+	if codeSize, err := FindSymbolSize(libAndroidPath, codeSymbol); err == nil && codeSize > 0 && codeSize < uint64(codePatchSize) {
+		return 0, fmt.Errorf("code patch size %d exceeds code symbol %s size %d in %s", codePatchSize, codeSymbol, codeSize, libAndroidPath)
+	}
+	if int(trapOff)+trapPatchSize > len(libAndroidBytes) {
+		return 0, fmt.Errorf("trap offset %d+%d exceeds %s size %d",
+			trapOff, trapPatchSize, libAndroidPath, len(libAndroidBytes))
+	}
+	if int(codeOff)+codePatchSize > len(libAndroidBytes) {
+		return 0, fmt.Errorf("code offset %d+%d exceeds %s size %d",
+			codeOff, codePatchSize, libAndroidPath, len(libAndroidBytes))
+	}
+	trapDiskBytes := libAndroidBytes[trapOff : int(trapOff)+trapPatchSize]
+	codeDiskBytes := libAndroidBytes[codeOff : int(codeOff)+codePatchSize]
+
+	trapOrigBackup, err := ReadMem(zygotePid, trapAddr, trapPatchSize)
+	if err != nil || len(trapOrigBackup) != trapPatchSize {
+		return 0, fmt.Errorf("read trap bytes: len=%d err=%w", len(trapOrigBackup), err)
+	}
+	codeOrigBackup, err := ReadMem(zygotePid, codeAddr, codePatchSize)
+	if err != nil || len(codeOrigBackup) != codePatchSize {
+		return 0, fmt.Errorf("read code cave bytes: len=%d err=%w", len(codeOrigBackup), err)
+	}
+	if !bytes.Equal(trapOrigBackup, trapDiskBytes) {
+		logger.Warn("zygote trap differs from on-disk; self-healing before injection",
+			"addr", trapAddr, "size", trapPatchSize, "symbol", trapSymbol)
+		if err := WriteMem(zygotePid, trapAddr, trapDiskBytes); err != nil {
 			return 0, fmt.Errorf("self-heal write: %w", err)
 		}
-		verify, err := ReadMem(zygotePid, setArgV0Addr, CUSTOM_TRAP_SIZE)
-		if err != nil || !bytes.Equal(verify, diskBytes) {
-			return 0, fmt.Errorf("self-heal verify failed: zygote bytes still differ from disk")
+		verify, err := ReadMem(zygotePid, trapAddr, trapPatchSize)
+		if err != nil || !bytes.Equal(verify, trapDiskBytes) {
+			return 0, fmt.Errorf("self-heal verify failed: trap bytes still differ from disk")
 		}
-		logger.Info("zygote self-healed from disk", "addr", setArgV0Addr)
-		origBackup = diskBytes
+		logger.Info("zygote trap self-healed from disk", "addr", trapAddr)
+		trapOrigBackup = trapDiskBytes
 	}
-	discardTrapPageBestEffort(zygotePid, setArgV0Addr, CUSTOM_TRAP_SIZE, "pre-injection self-heal")
+	if !bytes.Equal(codeOrigBackup, codeDiskBytes) {
+		logger.Warn("zygote code cave differs from on-disk; self-healing before injection",
+			"addr", codeAddr, "size", codePatchSize, "symbol", codeSymbol)
+		if err := WriteMem(zygotePid, codeAddr, codeDiskBytes); err != nil {
+			return 0, fmt.Errorf("self-heal code cave write: %w", err)
+		}
+		verify, err := ReadMem(zygotePid, codeAddr, codePatchSize)
+		if err != nil || !bytes.Equal(verify, codeDiskBytes) {
+			return 0, fmt.Errorf("self-heal verify failed: code cave bytes still differ from disk")
+		}
+		logger.Info("zygote code cave self-healed from disk", "addr", codeAddr)
+		codeOrigBackup = codeDiskBytes
+	}
+	discardTrapPageBestEffort(zygotePid, trapAddr, trapPatchSize, "pre-injection self-heal trap")
+	if codeAddr != trapAddr {
+		discardTrapPageBestEffort(zygotePid, codeAddr, codePatchSize, "pre-injection self-heal code cave")
+	}
 
 	linkerBase, err := GetModuleBase(zygotePid, "linker64")
 	if err != nil {
@@ -165,31 +313,46 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 		logger.Debug("resolved symbol", "symbol", dlsymName, "addr", dlsymAddr, "path", linkerPath)
 	}
 
-	stageImage, err := BuildDlopenStageImage(dlopenAddr, dlsymAddr, setArgV0Addr, libPaths, autostartSymbol, autostartArg)
+	stageImage, err := BuildDlopenStageImage(dlopenAddr, dlsymAddr, trapAddr, libPaths, autostartSymbol, autostartArg)
 	if err != nil {
 		return 0, err
 	}
-	stageName, err := randomChromiumName()
-	if err != nil {
-		return 0, err
+	stagePath := ""
+	var fullStub []byte
+	if trapStrategy == TrapStrategyDirectStageCave {
+		fullStub, err = BuildDirectStageStubShellcode(zygotePid, trapAddr, codeAddr)
+		if err != nil {
+			return 0, err
+		}
+		logger.Debug("stage prepared for direct executable code cave", "code_addr", codeAddr, "size", len(stageImage), "symbol", codeSymbol)
+	} else {
+		stagePath, err = writeStageIntoShortAppDir(pkgName, stageImage, targetUID)
+		if err != nil {
+			return 0, fmt.Errorf("write stage: %w", err)
+		}
+		defer os.Remove(stagePath)
+		logger.Debug("stage written", "stage_path", stagePath, "size", len(stageImage))
+		fullStub, err = BuildStubShellcodeWithMode(zygotePid, trapAddr, stagePath, targetUID, stageMode)
+		if err != nil {
+			return 0, err
+		}
 	}
-	stagePath, err := writeIntoAppSandbox(pkgName, stageName, stageImage, 0755, targetUID)
-	if err != nil {
-		return 0, fmt.Errorf("write stage: %w", err)
-	}
-	defer os.Remove(stagePath)
-	logger.Debug("stage written", "stage_path", stagePath, "size", len(stageImage))
-
-	trap, err := BuildStubShellcode(zygotePid, setArgV0Addr, stagePath, targetUID)
-	if err != nil {
-		return 0, err
-	}
+	trapPatch := fullStub
 
 	prevChildren := ChildrenOf(zygotePid)
 	logger.Debug("snapshot zygote children", "count", len(prevChildren))
 
-	logger.Info("install trap", "addr", setArgV0Addr, "size", len(trap))
-	if err := WriteMem(zygotePid, setArgV0Addr, trap); err != nil {
+	logger.Info("install trap", "addr", trapAddr, "size", len(trapPatch), "code_addr", codeAddr, "code_size", len(fullStub), "trap", trapStrategy.String())
+	if codeAddr != trapAddr {
+		codePatch := fullStub
+		if trapStrategy == TrapStrategyDirectStageCave {
+			codePatch = stageImage
+		}
+		if err := WriteMem(zygotePid, codeAddr, codePatch); err != nil {
+			return 0, fmt.Errorf("write code cave: %w", err)
+		}
+	}
+	if err := WriteMem(zygotePid, trapAddr, trapPatch); err != nil {
 		return 0, fmt.Errorf("write trap: %w", err)
 	}
 	zygoteRestored := false
@@ -197,27 +360,47 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 		if zygoteRestored {
 			return
 		}
-		if err := WriteMem(zygotePid, setArgV0Addr, origBackup); err != nil {
+		if err := WriteMem(zygotePid, trapAddr, trapOrigBackup); err != nil {
 			logger.Error("restore zygote trap WRITE failed — stub still installed; next run will self-heal",
-				"addr", setArgV0Addr, "error", err)
+				"addr", trapAddr, "error", err)
 			return
 		}
-		// Verify the write landed.  /proc/<pid>/mem can silently no-op on some
-		// kernels (e.g. when the page is marked unwritable mid-flight), and
-		// leaving the stub in zygote bricks every subsequent fork until reboot.
-		after, err := ReadMem(zygotePid, setArgV0Addr, CUSTOM_TRAP_SIZE)
+		if codeAddr != trapAddr {
+			if err := WriteMem(zygotePid, codeAddr, codeOrigBackup); err != nil {
+				logger.Error("restore zygote code cave WRITE failed — stub still installed; next run will self-heal",
+					"addr", codeAddr, "error", err)
+				return
+			}
+		}
+		after, err := ReadMem(zygotePid, trapAddr, trapPatchSize)
 		if err != nil {
 			logger.Error("restore zygote trap VERIFY-READ failed",
-				"addr", setArgV0Addr, "error", err)
+				"addr", trapAddr, "error", err)
 			return
 		}
-		if !bytes.Equal(after, origBackup) {
+		if !bytes.Equal(after, trapOrigBackup) {
 			logger.Error("restore zygote trap VERIFY MISMATCH — stub still installed; next run will self-heal",
-				"addr", setArgV0Addr)
+				"addr", trapAddr)
 			return
 		}
-		discardTrapPageBestEffort(zygotePid, setArgV0Addr, CUSTOM_TRAP_SIZE, "restore zygote trap")
-		logger.Debug("zygote trap restored", "addr", setArgV0Addr)
+		if codeAddr != trapAddr {
+			codeAfter, err := ReadMem(zygotePid, codeAddr, codePatchSize)
+			if err != nil {
+				logger.Error("restore zygote code cave VERIFY-READ failed",
+					"addr", codeAddr, "error", err)
+				return
+			}
+			if !bytes.Equal(codeAfter, codeOrigBackup) {
+				logger.Error("restore zygote code cave VERIFY MISMATCH — stub still installed; next run will self-heal",
+					"addr", codeAddr)
+				return
+			}
+		}
+		discardTrapPageBestEffort(zygotePid, trapAddr, trapPatchSize, "restore zygote trap")
+		if codeAddr != trapAddr {
+			discardTrapPageBestEffort(zygotePid, codeAddr, codePatchSize, "restore zygote code cave")
+		}
+		logger.Debug("zygote trap restored", "addr", trapAddr, "code_addr", codeAddr)
 		zygoteRestored = true
 	}
 	defer restoreZygote()
@@ -238,10 +421,10 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 		return 0, fmt.Errorf("zygote libandroid_runtime base: %w", err)
 	}
 
-	// Self-identifying scan: poll all new zygote children, look in each for an
-	// RWX anon region whose mailbox's pid slot matches the candidate's pid and
-	// status >= 1. The stage writes getpid() into the mailbox itself, so the
-	// match is unambiguous — no cmdline guessing, no racy ordering with unrelated
+	// Self-identifying scan: poll all new zygote children, look in each for the
+	// stub-created RW anonymous mailbox whose pid slot matches the candidate's
+	// pid and status >= 1. Only stage_dlopen publishes pid/status, so the match
+	// is unambiguous — no cmdline guessing, no racy ordering with unrelated
 	// background services that fork from zygote concurrently.
 	if waitTimeout <= 0 {
 		waitTimeout = detectTimeout
@@ -255,8 +438,9 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 	)
 	var childPid int
 	var childMailboxAddr uint64
-	var childSetArgV0Addr uint64
+	var childStageCodeAddr uint64
 	loggedCandidates := make(map[int]bool)
+stageDetectLoop:
 	for time.Now().Before(detectDeadline) {
 		for pid := range ChildrenOf(zygotePid) {
 			if prevChildren[pid] || !IsProcessAlive(pid) {
@@ -271,10 +455,10 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 				continue
 			}
 			// First pass: locate libandroid_runtime.so base. This MUST be a
-			// separate pass from the rwxp scan below: ASLR places the stage's
-			// anonymous region either below or above libandroid_runtime.so, and
+			// separate pass from mailbox scanning below: ASLR places the stage
+			// bookkeeping VMAs either below or above libandroid_runtime.so, and
 			// the maps are address-sorted. Discovering childBase inline meant
-			// that whenever the stage region sorted first (lower address), the
+			// that whenever the stage mapping sorted first (lower address), the
 			// match was gated on a childBase that was still 0, so the spinning
 			// child was skipped — detection then succeeded or timed out at
 			// random depending on the per-boot ASLR layout.
@@ -287,21 +471,35 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 			}
 			if !loggedCandidates[pid] {
 				rwxAnon := 0
+				xfiStatus := ""
 				for _, r := range ranges {
-					if r.Perms == "rwxp" && r.Path == "" {
+					if r.Perms == "rwxp" && isAnonymousMapPath(r.Path) {
 						rwxAnon++
+					}
+					if isAnonymousMapPath(r.Path) && strings.HasPrefix(r.Perms, "rw") && r.End-r.Start >= DLOPEN_STAGE_MAILBOX_SIZE {
+						if val, err := ReadMem(pid, r.Start, DLOPEN_STAGE_MAILBOX_SIZE); err == nil && len(val) == DLOPEN_STAGE_MAILBOX_SIZE {
+							pidField := binary.LittleEndian.Uint64(val[stagePidSlot : stagePidSlot+8])
+							status := binary.LittleEndian.Uint64(val[stageStatusSlot : stageStatusSlot+8])
+							stageCode := binary.LittleEndian.Uint64(val[stageCodeSlot : stageCodeSlot+8])
+							magic := binary.LittleEndian.Uint64(val[stageMagicSlot : stageMagicSlot+8])
+							if int(pidField) == pid && status >= 1 && status <= 4 &&
+								magic == stageMailboxMagic &&
+								stageCodeMappedFromPath(ranges, stageCode, stagePath) {
+								xfiStatus = fmt.Sprintf("base=0x%x pid=%d status=%d stage_code=0x%x", r.Start, pidField, status, stageCode)
+							}
+						}
 					}
 				}
 				trapState := "unknown"
 				trapHead := ""
 				if childBase != 0 {
-					childTrapAddr := childBase + (setArgV0Addr - zygoteBase)
-					if b, err := ReadMem(pid, childTrapAddr, min(16, len(trap))); err == nil {
+					childTrapAddr := childBase + (trapAddr - zygoteBase)
+					if b, err := ReadMem(pid, childTrapAddr, min(16, len(trapPatch))); err == nil {
 						trapHead = fmt.Sprintf("%x", b)
 						switch {
-						case len(b) <= len(trap) && bytes.Equal(b, trap[:len(b)]):
+						case len(b) <= len(trapPatch) && bytes.Equal(b, trapPatch[:len(b)]):
 							trapState = "installed"
-						case len(b) <= len(origBackup) && bytes.Equal(b, origBackup[:len(b)]):
+						case len(b) <= len(trapOrigBackup) && bytes.Equal(b, trapOrigBackup[:len(b)]):
 							trapState = "original"
 						default:
 							trapState = "other"
@@ -326,6 +524,7 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 					"maps", len(ranges),
 					"child_base", childBase,
 					"rwx_anon", rwxAnon,
+					"xfi_status", xfiStatus,
 					"trap_state", trapState,
 					"trap_head", trapHead,
 				)
@@ -334,72 +533,184 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 			if childBase == 0 {
 				continue
 			}
-			// Second pass: find the stage's RWX anonymous region and match the
-			// pid + status it wrote into its mailbox.
+			// Second pass: find the stage mailbox and match the pid + status that
+			// stage_dlopen wrote. The stub stores the RX stage mapping base in the
+			// debug slot before branching so we can hide that executable VMA too.
+			var candidateMailbox uint64
+			var candidateStageCode uint64
+			var candidateSetArgV0 uint64
 			for _, r := range ranges {
-				if r.Perms != "rwxp" || r.Path != "" || r.End-r.Start < DLOPEN_STAGE_MAILBOX_OFF+DLOPEN_STAGE_MAILBOX_SIZE {
+				if !isAnonymousMapPath(r.Path) || !strings.HasPrefix(r.Perms, "rw") || r.End-r.Start < DLOPEN_STAGE_MAILBOX_OFF+DLOPEN_STAGE_MAILBOX_SIZE {
 					continue
 				}
 				mb := r.Start + DLOPEN_STAGE_MAILBOX_OFF
-				val, err := ReadMem(pid, mb, 32)
-				if err != nil || len(val) != 32 {
+				val, err := ReadMem(pid, mb, DLOPEN_STAGE_MAILBOX_SIZE)
+				if err != nil || len(val) != DLOPEN_STAGE_MAILBOX_SIZE {
 					continue
 				}
-				pidField := int(binary.LittleEndian.Uint64(val[8:16]))
-				status := binary.LittleEndian.Uint64(val[16:24])
-				if pidField == pid && status >= 1 {
-					childPid = pid
-					childMailboxAddr = mb
-					childSetArgV0Addr = childBase + (setArgV0Addr - zygoteBase)
+				pidField := int(binary.LittleEndian.Uint64(val[stagePidSlot : stagePidSlot+8]))
+				status := binary.LittleEndian.Uint64(val[stageStatusSlot : stageStatusSlot+8])
+				stageCode := binary.LittleEndian.Uint64(val[stageCodeSlot : stageCodeSlot+8])
+				magic := binary.LittleEndian.Uint64(val[stageMagicSlot : stageMagicSlot+8])
+				if pidField == pid &&
+					status >= stageStatusReady &&
+					status < stageStatusDone &&
+					magic == stageMailboxMagic &&
+					stageCodeMappedFromPath(ranges, stageCode, stagePath) {
+					candidateMailbox = mb
+					candidateStageCode = stageCode
+					candidateSetArgV0 = childBase + (trapAddr - zygoteBase)
 					break
 				}
 			}
-			if childPid != 0 {
-				break
+			if candidateMailbox == 0 {
+				continue
 			}
-		}
-		if childPid != 0 {
-			break
+
+			logger.Info("stage ready",
+				"child_pid", pid,
+				"mailbox", candidateMailbox,
+				"value", uint64(stageStatusReady),
+			)
+
+			// Revert the trap in this child's setArgV0 page so the stage's BLR
+			// lands on real code instead of looping back into our stub. Zygote
+			// itself stays trapped until an accepted process loads the payload.
+			if err := WriteMem(pid, candidateSetArgV0, trapOrigBackup); err != nil {
+				return pid, fmt.Errorf("restore child trap: %w", err)
+			}
+			discardTrapPageBestEffort(pid, candidateSetArgV0, trapPatchSize, "restore child trap")
+			logger.Debug("child trap restored",
+				"child_pid", pid,
+				"addr", candidateSetArgV0,
+				"size", len(trapOrigBackup),
+			)
+
+			// Release the single real setArgV0 call.  The stage will then publish
+			// status=2 before any payload dlopen.  At that point the child has
+			// crossed Android app specialization and carries the target app UID.
+			// Keep argv0 as evidence only: on some protected/large apps the final
+			// /proc/<pid>/cmdline is not visible until this native stack returns,
+			// so blocking here for the final string can deadlock startup and cause
+			// ActivityManager's "failed to attach" kill.
+			if err := WriteMem(pid, candidateMailbox+stageGateSlot, uint64Bytes(stageGateRestore)); err != nil {
+				return pid, fmt.Errorf("signal stage restore: %w", err)
+			}
+			logger.Debug("stage restore signaled", "child_pid", pid, "mailbox", candidateMailbox, "slot", uint64(stageGateSlot), "value", uint64(stageGateRestore))
+
+			for time.Now().Before(detectDeadline) {
+				if !IsProcessAlive(pid) {
+					logger.Info("stage child exited before process-ready decision", "child_pid", pid)
+					continue stageDetectLoop
+				}
+				val, err := ReadMem(pid, candidateMailbox+stageStatusSlot, 8)
+				if err == nil && len(val) == 8 && binary.LittleEndian.Uint64(val) >= stageStatusDone {
+					logger.Debug("stage child already done before decision", "child_pid", pid)
+					continue stageDetectLoop
+				}
+				if err == nil && len(val) == 8 && binary.LittleEndian.Uint64(val) >= stageStatusProcessNamed {
+					var argv0 string
+					var argvErr error
+					var procUID int
+					var uidOK bool
+					for {
+						argv0, argvErr = procCmdlineArgv0(pid)
+						procUID, uidOK = procStatusUID(pid)
+						if time.Now().After(detectDeadline) || !IsProcessAlive(pid) {
+							break
+						}
+						if uidOK && targetUID > 0 && procUID != targetUID {
+							// Wrong Linux app id: this is not our package.  Release it
+							// immediately so unrelated forks do not stall behind our trap.
+							break
+						}
+						if uidOK && targetUID > 0 && procUID == targetUID {
+							break
+						}
+						logger.Debug("stage child waiting for target uid",
+							"child_pid", pid,
+							"argv0", argv0,
+							"argv_err", argvErr,
+							"uid", procUID,
+							"uid_ok", uidOK,
+							"target_uid", targetUID,
+						)
+						time.Sleep(pollInterval)
+					}
+					nameOK := argvErr == nil && processNameMatchesPackage(argv0, pkgName)
+					uidMatches := uidOK && targetUID > 0 && procUID == targetUID
+					if !uidMatches {
+						if !IsProcessAlive(pid) {
+							logger.Debug("stage child exited before target uid match",
+								"child_pid", pid,
+								"argv0", argv0,
+								"argv_err", argvErr,
+								"uid", procUID,
+								"uid_ok", uidOK,
+								"target_uid", targetUID,
+							)
+							continue stageDetectLoop
+						}
+						if err := WriteMem(pid, candidateMailbox+stageGateSlot, uint64Bytes(stageGateReject)); err != nil {
+							if !IsProcessAlive(pid) {
+								logger.Debug("stage child exited before reject gate write",
+									"child_pid", pid,
+									"argv0", argv0,
+									"argv_err", argvErr,
+									"uid", procUID,
+									"uid_ok", uidOK,
+									"target_uid", targetUID,
+									"error", err,
+								)
+								continue stageDetectLoop
+							}
+							return pid, fmt.Errorf("reject non-target stage child: %w", err)
+						}
+						logger.Debug("stage child rejected",
+							"child_pid", pid,
+							"argv0", argv0,
+							"argv_err", argvErr,
+							"uid", procUID,
+							"uid_ok", uidOK,
+							"target_uid", targetUID,
+						)
+						continue stageDetectLoop
+					}
+					if !nameOK {
+						logger.Debug("stage child uid matched while argv0 is not settled; accepting by uid",
+							"child_pid", pid,
+							"argv0", argv0,
+							"argv_err", argvErr,
+							"uid", procUID,
+							"target_uid", targetUID,
+						)
+					}
+					if err := WriteMem(pid, candidateMailbox+stageGateSlot, uint64Bytes(stageGateAccept)); err != nil {
+						return pid, fmt.Errorf("accept stage child: %w", err)
+					}
+					childPid = pid
+					childMailboxAddr = candidateMailbox
+					childStageCodeAddr = candidateStageCode
+					logger.Info("stage child accepted",
+						"child_pid", childPid,
+						"mailbox", childMailboxAddr,
+						"uid", procUID,
+						"uid_match", uidMatches,
+					)
+					break stageDetectLoop
+				}
+				time.Sleep(pollInterval)
+			}
 		}
 		time.Sleep(pollInterval)
 	}
 	if childPid == 0 {
-		return 0, fmt.Errorf("stage mailbox timeout (no matching child appeared)")
+		return 0, fmt.Errorf("stage mailbox timeout (no matching %s child appeared)", pkgName)
 	}
-	logger.Info("stage ready",
-		"child_pid", childPid,
-		"mailbox", childMailboxAddr,
-		"value", uint64(1),
-	)
-
-	// Revert the trap in the child's setArgV0 page so the stage's BLR lands
-	// on real code instead of looping back into our stub.
-	if err := WriteMem(childPid, childSetArgV0Addr, origBackup); err != nil {
-		return childPid, fmt.Errorf("restore child trap: %w", err)
-	}
-	discardTrapPageBestEffort(childPid, childSetArgV0Addr, CUSTOM_TRAP_SIZE, "restore child trap")
-	logger.Debug("child trap restored",
-		"addr", childSetArgV0Addr,
-		"size", len(origBackup),
-	)
-
-	// Mailbox slot layout (see stage_dlopen.s): [0]=handle [8]=pid [16]=status
-	// [24]=gate (injector->stage counter) [32]=loaded (stage->injector counter).
-	const (
-		gateSlot   = 24
-		loadedSlot = 32
-	)
-
-	// Release the stage's single setArgV0 call: gate=1. The child's trap page is
-	// restored, so the stage's BLR now lands on real code.
-	if err := WriteMem(childPid, childMailboxAddr+gateSlot, uint64Bytes(1)); err != nil {
-		return childPid, fmt.Errorf("signal stage: %w", err)
-	}
-	logger.Debug("stage signaled", "mailbox", childMailboxAddr, "slot", uint64(gateSlot), "value", uint64(1))
 
 	// Gated load loop. The stage loads libPaths in order; for each payload i it
 	// publishes loaded>=i+1 once its dlopen returns (handle in the handle slot,
-	// held stable until we ack), then spins for gate>=i+2. We confirm the handle
+	// held stable until we ack), then spins for gate>=i+3. We confirm the handle
 	// and ack so the stage advances to payload i+1.
 	//
 	// The soinfo-unlink + VMA-hide teardown is DEFERRED to after every payload is
@@ -409,6 +720,7 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 	// unreachable from the list head — which silently dropped payload i+1 from
 	// the walk. Tearing everything down only once loading is finished keeps the
 	// chain intact for every payload and matches the original post-stage timing.
+	payloadHandles := make([]uint64, len(libPaths))
 	for i, libPath := range libPaths {
 		var handle uint64
 		gotLoaded := false
@@ -417,9 +729,9 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 			if !IsProcessAlive(childPid) {
 				return childPid, fmt.Errorf("child exited before dlopen of payload %d (%s)", i, libPath)
 			}
-			val, err := ReadMem(childPid, childMailboxAddr, loadedSlot+8)
-			if err == nil && len(val) == loadedSlot+8 &&
-				binary.LittleEndian.Uint64(val[loadedSlot:loadedSlot+8]) >= uint64(i+1) {
+			val, err := ReadMem(childPid, childMailboxAddr, stageLoadedSlot+8)
+			if err == nil && len(val) == stageLoadedSlot+8 &&
+				binary.LittleEndian.Uint64(val[stageLoadedSlot:stageLoadedSlot+8]) >= uint64(i+1) {
 				handle = binary.LittleEndian.Uint64(val[0:8])
 				gotLoaded = true
 				break
@@ -434,13 +746,14 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 		} else {
 			logger.Info("dlopen complete", "index", i, "payload", libPath, "handle", handle)
 		}
+		payloadHandles[i] = handle
 
-		// Ack payload i: gate=i+2 releases the stage to the next payload (or, for
+		// Ack payload i: gate=i+3 releases the stage to the next payload (or, for
 		// the last one, to its final madvise + status=3 + RET).
-		if err := WriteMem(childPid, childMailboxAddr+gateSlot, uint64Bytes(uint64(i+2))); err != nil {
+		if err := WriteMem(childPid, childMailboxAddr+stageGateSlot, uint64Bytes(uint64(i+3))); err != nil {
 			return childPid, fmt.Errorf("ack payload %d: %w", i, err)
 		}
-		logger.Debug("payload acked", "index", i, "slot", uint64(gateSlot), "value", uint64(i+2))
+		logger.Debug("payload acked", "index", i, "slot", uint64(stageGateSlot), "value", uint64(i+3))
 	}
 
 	// Wait for the stage to finish executing. The stage writes status=3 as its
@@ -461,16 +774,29 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 	} else {
 		logger.Warn("stage done signal not observed", "mailbox", childMailboxAddr)
 	}
+	if trapStrategy == TrapStrategyDirectStageCave && childStageCodeAddr != 0 {
+		if err := WriteMem(childPid, childStageCodeAddr, codeOrigBackup); err != nil {
+			logger.Warn("restore child direct stage code cave failed (non-fatal)", "child_pid", childPid, "addr", childStageCodeAddr, "error", err)
+		} else {
+			discardTrapPageBestEffort(childPid, childStageCodeAddr, codePatchSize, "restore child direct stage code cave")
+			logger.Debug("child direct stage code cave restored", "child_pid", childPid, "addr", childStageCodeAddr)
+		}
+	}
 
 	// Per-payload teardown, now that every payload is loaded: unlink each soinfo
 	// from the solist and hide its VMA ranges. UnlinkSoinfo walks from the list
 	// head and re-links prev->next each time, so the remaining payloads stay
-	// reachable regardless of unlink order. Matches by the staged path, unique
-	// per payload.
+	// reachable regardless of unlink order. Matches by the staged path and by
+	// the dlopen-returned handle stored in bionic's soinfo, so private realpath
+	// layout drift does not make unlinking brittle.
 	soinfoUnlinked := 0
 	vmaRangesTotal, vmaHiddenTotal := 0, 0
 	for i, libPath := range libPaths {
-		hr, err := UnlinkSoinfo(childPid, targetUID, libPath, apiLevel)
+		if trapStrategy == TrapStrategyDirectStageCave {
+			logger.Debug("direct stage keeps payload soinfo linked for early constructor/runtime discovery", "index", i, "payload", libPath)
+			continue
+		}
+		hr, err := UnlinkSoinfoByHandle(childPid, targetUID, libPath, payloadHandles[i], apiLevel)
 		if err != nil {
 			logger.Warn("soinfo unlink failed (non-fatal)", "index", i, "payload", libPath, "error", err)
 		}
@@ -481,19 +807,32 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 		vmaHiddenTotal += hr.VmaHidden
 	}
 
-	// Hide the stage's 256 KB RWX anonymous region (when vma_hide is active). The
-	// stage has already returned by now; vma_hide only delists the VMA from /proc
-	// enumeration, the pages stay mapped.
+	// Hide the stage bookkeeping VMAs (when vma_hide is active). The stage has
+	// already returned by now; vma_hide only delists VMAs from /proc enumeration,
+	// the pages stay mapped. There are two small pieces now: RW mailbox and
+	// executable stage code.
 	stageHidden := false
 	if VmaHideUsable() {
-		stageBase := childMailboxAddr - DLOPEN_STAGE_MAILBOX_OFF
-		stageEnd := stageBase + STAGE_REGION_SIZE
-		if err := hideVma(targetUID, stageBase, stageEnd); err != nil {
-			logger.Warn("stage vma_hide failed (non-fatal)", "error", err)
+		stageHideNeed, stageHideOK := 1, 0
+		mailboxBase := childMailboxAddr - DLOPEN_STAGE_MAILBOX_OFF
+		mailboxEnd := mailboxBase + STAGE_REGION_SIZE
+		if err := hideVma(targetUID, mailboxBase, mailboxEnd); err != nil {
+			logger.Warn("stage mailbox vma_hide failed (non-fatal)", "error", err)
 		} else {
-			stageHidden = true
-			logger.Info("stage vma hidden", "stage_base", stageBase, "stage_end", stageEnd)
+			stageHideOK++
+			logger.Info("stage mailbox vma hidden", "stage_base", mailboxBase, "stage_end", mailboxEnd)
 		}
+		if childStageCodeAddr != 0 && trapStrategy != TrapStrategyDirectStageCave {
+			stageHideNeed++
+			stageCodeEnd := childStageCodeAddr + DLOPEN_STAGE_SIZE
+			if err := hideVma(targetUID, childStageCodeAddr, stageCodeEnd); err != nil {
+				logger.Warn("stage code vma_hide failed (non-fatal)", "error", err, "stage_code", childStageCodeAddr)
+			} else {
+				stageHideOK++
+				logger.Info("stage code vma hidden", "stage_base", childStageCodeAddr, "stage_end", stageCodeEnd)
+			}
+		}
+		stageHidden = stageHideOK == stageHideNeed
 	}
 
 	// Every payload is dlopen'd by now (the mapping persists independently of the

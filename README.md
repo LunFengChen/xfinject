@@ -45,16 +45,16 @@ xmake run        ──push──> /data/local/tmp/<lib>.so          (payload)
                               │  3. clear /proc/vma_hide entries for UID    │
                               │  4. force-stop pkg (skip if already dead),  │
                               │     bounded-poll for kill to take effect    │
-                              │  5. stage payload → /data/data/<pkg>/       │
-                              │     .org.chromium.<rand>.tmp                │
+                              │  5. stage payload → /data/user/0/<pkg>/files│
+                              │     /.org.chromium.<rand>.tmp               │
                               │  6. resolve setArgV0 + __loader_dlopen      │
-                              │  7. write 428-byte stub @ setArgV0          │
+                              │  7. write 368-byte stub @ setArgV0          │
                               │  8. am start <main_activity>                │
                               │  9. detect new child via /proc walk ──┐     │
                               │ 10. restore zygote setArgV0           │     │
                               │ 11. poll stage mailbox value=1        │  ┌──┴─────────────────┐
                               │ 12. restore child setArgV0            │  │  child app process │
-                              │ 13. write release flag (value=1)      ├──┤  • mmap 256K RWX   │
+                              │ 13. write release flag (value=1)      ├──┤  • mmap RW mailbox │
                               │ 14. poll mailbox value>=2 → handle    │  │  • read stage      │
                               │ 15. poll mailbox value=3 (stage ret)  │  │  • BR to stage     │
                               │ 16. UnlinkSoinfo + vma_hide           │  │  • value=1 (ready) │
@@ -98,15 +98,15 @@ Why not other entry points:
 
 ### 2. Stub + stage architecture
 
-The trap itself is only 428 bytes (`custom_stub.s` → `custom_stub.bin`). Its job:
+The trap itself is only 368 bytes (`custom_stub.s` → `custom_stub.bin`). Its job:
 
 1. Filter — `getpid()` matches zygote, then `getuid()` matches the target app's
    UID, so unrelated forks (`SystemUI`, `system_server` children) fall straight
-   through to the real `setArgV0`.
-2. `openat`/`mmap` a 256 KB anonymous RWX region, `read` the 4 KB stage file from
-   `/data/local/tmp/.gzs.<nanos>` into it.
-3. Patch the stage's `_orig_hook_slot` with the address of the real `setArgV0`.
-4. `BR` to the stage.
+   through to the real `setArgV0` with the original call state.
+2. For the matching app child only, allocate a 4 KB anonymous RW mailbox.
+3. `openat`/`mmap` the prepared 4 KB stage file as file-backed RX from the app's
+   private staging path.
+4. `BR` to the stage with `x16 = mailbox`.
 
 The stub uses only `x16`/`x17` (caller-saved IP scratch) and `x9`–`x11` — never any
 callee-saved register. AArch64 callee-saved state (`x19`–`x28`) flows through to
@@ -119,15 +119,15 @@ silently corrupted ART's runtime state. The app would keep running and crash lat
 
 ### 3. The dlopen stage
 
-The 4 KB stage (`stage_dlopen.s` → `stage_dlopen.bin`) runs from the new RWX
-anonymous mapping — never from a patched system library — so the injector can safely
-restore the child's `setArgV0` page without clobbering still-executing shellcode.
-This is the fundamental icache problem that makes "inline" traps unsafe across COW
-restores.
+The 4 KB stage (`stage_dlopen.s` → `stage_dlopen.bin`) runs from the file-backed RX
+mapping — never from a patched system library and never from anonymous RWX — so the
+injector can safely restore the child's `setArgV0` page without clobbering
+still-executing shellcode. This is the fundamental icache problem that makes
+"inline" traps unsafe across COW restores.
 
 The stage loads N payloads (passed via repeated `--lib`, in order) into the one
-trapped child. The mailbox is a 48-byte struct at a fixed offset in the stage
-region, laid out as five `uint64` slots. `gate` (injector → stage) and `loaded`
+trapped child. The mailbox is a separate 48-byte struct in the stub-created RW
+mapping, laid out as six `uint64` slots. `gate` (injector → stage) and `loaded`
 (stage → injector) are monotonic counters that gate each payload:
 
 | offset | name   | written by | meaning                                              |
@@ -181,7 +181,7 @@ Two-step fix:
 - **In the child**: `madvise(page, 8192, MADV_DONTNEED)` from the stage drops the
   anonymous page; subsequent access faults back from the page cache. Net result:
   smaps `Anonymous=0`, `Private_Dirty=0`, `Shared_Clean=full segment size`. SHA-256
-  of the 428-byte trap window matches the disk file byte-for-byte.
+  of the 368-byte trap window matches the disk file byte-for-byte.
 
 ### 5. soinfo unlinking
 
@@ -228,9 +228,9 @@ The injector adds entries for:
 - **`[anon:.bss]`** (`rw-p`, named) immediately after the last payload segment. Sized
   to `LOAD#3 (memsz − filesz)`, this is the zero-init tail of the payload's data
   segment and was the most distinctive of the leftover signals.
-- **The 256 KB stage region** (`rwxp`, anonymous). The stub `mmap`s exactly `0x40000`
-  bytes for the stage; this exact-size RWX anonymous mapping outside ART's code-cache
-  pattern was an obvious fingerprint until we hid it.
+- **The stage bookkeeping VMAs**: a 4 KB anonymous RW mailbox and a 4 KB file-backed
+  RX stage mapping. The old 256 KB anonymous RWX stage region is gone; when
+  `/proc/vma_hide` is active we hide both of the remaining small stage VMAs.
 
 Detection of satellite VMAs is fixed-point: each newly-added region extends the
 boundary set, so a chain `r-xp ↔ ---p ↔ r--p ↔ ---p ↔ rw-p ↔ [anon:.bss]` is fully
@@ -278,7 +278,7 @@ src/
 ├── utils.go              Process discovery, activity resolution, force-stop, uid
 │                         lookup (syscall.Stat — no exec), API-level detection
 ├── logger.go             Structured logging (catppuccin theme, per-key colors)
-├── custom_stub.bin       428-byte stub binary (embed)
+├── custom_stub.bin       368-byte stub binary (embed)
 └── stage_dlopen.bin      4 KB stage binary (embed)
 
 custom_stub.s             stub source — assemble with aarch64-linux-gnu-as
@@ -373,8 +373,8 @@ accepts them comma-separated and expands them.
 [+] zygote located zygote_pid=1012
 [+] resolved activity package=com.example.app activity=com.example.app/.MainActivity
 [+] stage injector start package=com.example.app api=36
-[+] install trap addr=0x7f0b804f18 size=428
-[+] waiting for stage package=com.example.app zygote_pid=1012 mailbox_off=0x178 timeout_ms=20000
+[+] install trap addr=0x7f0b804f18 size=368
+[+] waiting for stage package=com.example.app zygote_pid=1012 mailbox_off=0x0 timeout_ms=20000
 [+] stage ready child_pid=23761 mailbox=0x7f1840d140 value=0x1
 [+] dlopen complete index=0 payload=/data/data/com.example.app/.org.chromium.8f41c3132b9d3df9.tmp handle=0x52bdfee21f1aa963
 [+] dlopen complete index=1 payload=/data/data/com.example.app/.org.chromium.1b7c0a9e44d5e210.tmp handle=0x10ca5b8930a6eff7

@@ -61,6 +61,15 @@ func procStartTime(pid int) (uint64, bool) {
 	return startTime, true
 }
 
+func procCmdlineArgv0(pid int) (string, error) {
+	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return "", err
+	}
+	argv0, _, _ := bytes.Cut(cmdline, []byte{0})
+	return string(argv0), nil
+}
+
 // FindProcessPid scans /proc for the canonical top-level process whose
 // cmdline argv[0] equals `processName` EXACTLY and whose parent is init
 // (PPid == 1).
@@ -95,14 +104,11 @@ func FindProcessPid(processName string) (int, error) {
 		if err != nil {
 			continue
 		}
-		cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		argv0, err := procCmdlineArgv0(pid)
 		if err != nil {
 			continue
 		}
-		// argv[0] is the first NUL-delimited token; bytes.Cut returns the whole
-		// slice when there is no NUL.
-		argv0, _, _ := bytes.Cut(cmdline, []byte{0})
-		if string(argv0) != processName {
+		if argv0 != processName {
 			continue
 		}
 		ppid, ok := ppidOf(pid)
@@ -318,10 +324,32 @@ func LaunchPackage(pkgName, mainActivity string) error {
 // GetAppUID returns the uid that owns /data/data/<pkg>. Zero on failure.
 func GetAppUID(pkgName string) int {
 	var st syscall.Stat_t
-	if err := syscall.Stat(fmt.Sprintf("/data/data/%s", pkgName), &st); err != nil {
+	if err := syscall.Stat(fmt.Sprintf("/data/data/%s", pkgName), &st); err == nil && st.Uid > 0 {
+		return int(st.Uid)
+	}
+	if err := syscall.Stat(fmt.Sprintf("/data/user/0/%s", pkgName), &st); err == nil && st.Uid > 0 {
+		return int(st.Uid)
+	}
+
+	out, err := exec.Command("cmd", "package", "list", "packages", "-U", pkgName).Output()
+	if err != nil {
 		return 0
 	}
-	return int(st.Uid)
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "package:"+pkgName+" ") {
+			continue
+		}
+		for _, field := range strings.Fields(line) {
+			if uidText, ok := strings.CutPrefix(field, "uid:"); ok {
+				uid, err := strconv.Atoi(uidText)
+				if err == nil && uid > 0 {
+					return uid
+				}
+			}
+		}
+	}
+	return 0
 }
 
 // GetAndroidAPILevel reads ro.build.version.sdk straight from /system/build.prop.

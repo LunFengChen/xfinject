@@ -1,7 +1,9 @@
 package xfinject
 
 import (
+	"encoding/binary"
 	"fmt"
+	"path/filepath"
 	"strings"
 )
 
@@ -50,18 +52,48 @@ func realpathCandidateOffsets(base int) []int {
 // window of candidates and return the first that decodes to a path-like
 // string (starts with '/'). Returns "" if no offset yields a plausible path.
 func readSoinfoRealpath(pid int, soinfoAddr uint64, offsets SoinfoOffsets) (string, error) {
+	paths, err := readSoinfoRealpathCandidates(pid, soinfoAddr, offsets)
+	if len(paths) > 0 {
+		return paths[0], nil
+	}
+	return "", err
+}
+
+func readSoinfoRealpathCandidates(pid int, soinfoAddr uint64, offsets SoinfoOffsets) ([]string, error) {
+	seen := make(map[string]bool)
+	var paths []string
 	var lastErr error
-	for _, off := range realpathCandidateOffsets(offsets.Realpath) {
+	addCandidate := func(off int) {
 		s, err := decodeStdString(pid, soinfoAddr+uint64(off))
 		if err != nil {
 			lastErr = err
-			continue
+			return
 		}
 		if len(s) > 0 && s[0] == '/' {
-			return s, nil
+			s = strings.TrimSuffix(s, " (deleted)")
+			if !seen[s] {
+				seen[s] = true
+				paths = append(paths, s)
+			}
 		}
 	}
-	return "", lastErr
+	for _, off := range realpathCandidateOffsets(offsets.Realpath) {
+		addCandidate(off)
+	}
+	if len(paths) > 0 {
+		return paths, nil
+	}
+	// Fallback for vendor/Android minor layout drift.  `realpath_` is private
+	// bionic state, so do not make exact offsets a hard contract: scan the
+	// beginning of the soinfo for any libc++ std::string that decodes to an
+	// absolute path, then the caller still requires path/handle confirmation.
+	for off := 0x80; off < 0x500; off += 8 {
+		addCandidate(off)
+	}
+	if len(paths) > 0 {
+		return paths, nil
+	}
+	return nil, lastErr
 }
 
 func decodeStdString(pid int, addr uint64) (string, error) {
@@ -85,6 +117,53 @@ func decodeStdString(pid int, addr uint64) (string, error) {
 	return string(strData[1 : 1+length]), nil
 }
 
+func pathMatchesPayload(path, payloadPath string) bool {
+	path = strings.TrimSuffix(path, " (deleted)")
+	payloadPath = strings.TrimSuffix(payloadPath, " (deleted)")
+	if path == "" || payloadPath == "" {
+		return false
+	}
+	if path == payloadPath ||
+		sameAndroidDataPath(path, payloadPath) ||
+		strings.Contains(path, payloadPath) {
+		return true
+	}
+	// The staged payload name is randomly generated and unique for this run.
+	// Accept a basename match as a fallback for linker namespace/path
+	// canonicalization that strips or rewrites the app data prefix.
+	return filepath.Base(path) == filepath.Base(payloadPath)
+}
+
+func findUint64Aligned(buf []byte, needle uint64) int {
+	if needle == 0 {
+		return -1
+	}
+	for off := 0; off+8 <= len(buf); off += 8 {
+		if binary.LittleEndian.Uint64(buf[off:off+8]) == needle {
+			return off
+		}
+	}
+	return -1
+}
+
+func containsUint64Aligned(buf []byte, needle uint64) bool {
+	return findUint64Aligned(buf, needle) >= 0
+}
+
+func soinfoHandleOffset(pid int, soinfoAddr uint64, handle uint64) int {
+	if handle == 0 {
+		return -1
+	}
+	for _, size := range []int{0x800, 0x400, 0x200} {
+		data, err := ReadMem(pid, soinfoAddr, size)
+		if err != nil || len(data) != size {
+			continue
+		}
+		return findUint64Aligned(data, handle)
+	}
+	return -1
+}
+
 type payloadVmaRange struct {
 	Start uint64
 	End   uint64
@@ -104,7 +183,7 @@ func findPayloadVmaRanges(pid int, payloadPath string) ([]payloadVmaRange, error
 	}
 	var result []payloadVmaRange
 	for _, r := range ranges {
-		if r.Path != "" && strings.Contains(r.Path, payloadPath) {
+		if r.Path != "" && pathMatchesPayload(r.Path, payloadPath) {
 			result = append(result, payloadVmaRange{Start: r.Start, End: r.End, Perms: r.Perms, Path: r.Path})
 			logger.Debug("payload segment", "start", r.Start, "end", r.End, "perms", r.Perms)
 		}
@@ -246,6 +325,35 @@ func (r SoinfoHideResult) FullyHidden() bool {
 	return r.VmaActive && r.VmaRanges > 0 && r.VmaHidden == r.VmaRanges
 }
 
+func hidePayloadVmas(pid int, uid int, payloadPath string, res *SoinfoHideResult) {
+	if res == nil || !vmaHideActive {
+		return
+	}
+	vmaRanges, err := findPayloadVmaRanges(pid, payloadPath)
+	if err != nil {
+		logger.Warn("find payload VMA ranges failed", "error", err)
+	}
+	res.VmaRanges = len(vmaRanges)
+	var vmaBase, vmaEnd uint64
+	hidden := 0
+	for _, vr := range vmaRanges {
+		if vmaBase == 0 || vr.Start < vmaBase {
+			vmaBase = vr.Start
+		}
+		if vr.End > vmaEnd {
+			vmaEnd = vr.End
+		}
+		if err := hideVma(uid, vr.Start, vr.End); err != nil {
+			logger.Warn("vma_hide failed", "start", vr.Start, "end", vr.End, "error", err)
+		} else {
+			logger.Debug("vma hidden", "start", vr.Start, "end", vr.End, "perms", vr.Perms)
+			hidden++
+		}
+	}
+	res.VmaHidden = hidden
+	logger.Info("payload vmas hidden", "count", hidden, "of", res.VmaRanges, "base", vmaBase, "end", vmaEnd)
+}
+
 // UnlinkSoinfo finds the payload on the linker's solist, hides every VMA
 // belonging to it (file-backed segments + linker guard pages + [anon:.bss])
 // from the app's UID via xfvmahide, then patches it out of the linked
@@ -253,8 +361,21 @@ func (r SoinfoHideResult) FullyHidden() bool {
 // the caller report honestly whether hiding fully succeeded; a returned error is
 // a hard failure of the unlink itself (the payload could not be located/patched).
 func UnlinkSoinfo(pid int, uid int, payloadPath string, apiLevel int) (SoinfoHideResult, error) {
+	return UnlinkSoinfoByHandle(pid, uid, payloadPath, 0, apiLevel)
+}
+
+// UnlinkSoinfoByHandle is the same operation as UnlinkSoinfo, but also accepts
+// the exact handle returned by dlopen. Android's bionic returns a stable
+// randomized handle stored inside the soinfo; using it as a second identity
+// source avoids relying solely on private realpath_ offsets.
+func UnlinkSoinfoByHandle(pid int, uid int, payloadPath string, payloadHandle uint64, apiLevel int) (SoinfoHideResult, error) {
 	res := SoinfoHideResult{VmaActive: vmaHideActive}
 	offsets := GetSoinfoOffsets(apiLevel)
+
+	// Hide the VMAs before touching private linker structures.  Maps visibility
+	// is the time-sensitive anti-detection surface; soinfo unlinking is a best
+	// effort cleanup and may fail on OEM/private linker layout drift.
+	hidePayloadVmas(pid, uid, payloadPath, &res)
 
 	linkerBase, err := GetModuleBase(pid, "linker64")
 	if err != nil {
@@ -300,6 +421,17 @@ func UnlinkSoinfo(pid int, uid int, payloadPath string, apiLevel int) (SoinfoHid
 
 	logger.Debug("walking solist", "addr", headPtr)
 
+	type candidate struct {
+		addr        uint64
+		prevAddr    uint64
+		prevSoinfo  uint64
+		path        string
+		pathMatch   bool
+		handleMatch bool
+		handleOff   int
+	}
+	var pathCandidate *candidate
+	var handleCandidates []candidate
 	var prevAddr uint64
 	var prevSoinfo uint64
 	current := headPtr
@@ -307,77 +439,51 @@ func UnlinkSoinfo(pid int, uid int, payloadPath string, apiLevel int) (SoinfoHid
 	for current != 0 && iterations < 512 {
 		iterations++
 
-		path, err := readSoinfoRealpath(pid, current, offsets)
-		if err == nil && path != "" && strings.Contains(path, payloadPath) {
-			logger.Debug("payload soinfo found", "addr", current, "path", path)
-
-			// VMA hiding is gated on the kernel module; when inactive we skip the
-			// maps scan + hide entirely and only unlink the soinfo from the list.
-			if vmaHideActive {
-				vmaRanges, err := findPayloadVmaRanges(pid, payloadPath)
-				if err != nil {
-					logger.Warn("find payload VMA ranges failed", "error", err)
-				}
-				res.VmaRanges = len(vmaRanges)
-				var vmaBase, vmaEnd uint64
-				hidden := 0
-				for _, vr := range vmaRanges {
-					if vmaBase == 0 || vr.Start < vmaBase {
-						vmaBase = vr.Start
-					}
-					if vr.End > vmaEnd {
-						vmaEnd = vr.End
-					}
-					if err := hideVma(uid, vr.Start, vr.End); err != nil {
-						logger.Warn("vma_hide failed", "start", vr.Start, "end", vr.End, "error", err)
-					} else {
-						logger.Debug("vma hidden", "start", vr.Start, "end", vr.End, "perms", vr.Perms)
-						hidden++
-					}
-				}
-				res.VmaHidden = hidden
-				logger.Info("payload vmas hidden", "count", hidden, "of", res.VmaRanges, "base", vmaBase, "end", vmaEnd)
+		paths, err := readSoinfoRealpathCandidates(pid, current, offsets)
+		if err != nil && len(paths) == 0 {
+			logger.Debug("soinfo path decode failed", "addr", current, "error", err)
+		}
+		pathMatch := false
+		matchPath := ""
+		for _, path := range paths {
+			if pathMatchesPayload(path, payloadPath) {
+				pathMatch = true
+				matchPath = path
+				break
 			}
-
-			targetNext, err := ReadPointer(pid, current+uint64(offsets.Next))
-			if err != nil {
-				return res, fmt.Errorf("read target next: %w", err)
+			if matchPath == "" {
+				matchPath = path
 			}
-			// bionic keeps both the list head (solist) and the tail pointer
-			// (sonext).  If the payload is currently the tail, only patching
-			// prev->next leaves sonext dangling at the orphaned payload.  A later
-			// app dlopen then appends new soinfos behind that orphan, making them
-			// unreachable from solist; their eventual dlclose aborts with
-			// "soinfo is not in soinfo_list (double unload?)".
-			if sonextAddr != 0 {
-				sonext, err := ReadPointer(pid, sonextAddr)
-				if err != nil {
-					logger.Warn("read sonext failed", "error", err)
-				} else if sonext == current {
-					if err := WritePointer(pid, sonextAddr, prevSoinfo); err != nil {
-						return res, fmt.Errorf("patch sonext tail: %w", err)
-					}
-					logger.Debug("sonext retargeted", "old", current, "new", prevSoinfo)
-				}
+		}
+		handleOff := soinfoHandleOffset(pid, current, payloadHandle)
+		handleMatch := handleOff >= 0
+		if pathMatch || handleMatch {
+			c := candidate{
+				addr:        current,
+				prevAddr:    prevAddr,
+				prevSoinfo:  prevSoinfo,
+				path:        matchPath,
+				pathMatch:   pathMatch,
+				handleMatch: handleMatch,
+				handleOff:   handleOff,
 			}
-			if prevAddr == 0 {
-				if err := WritePointer(pid, solistAddr, targetNext); err != nil {
-					return res, fmt.Errorf("patch solist head: %w", err)
-				}
-			} else {
-				if err := WritePointer(pid, prevAddr, targetNext); err != nil {
-					return res, fmt.Errorf("patch prev->next: %w", err)
-				}
+			if pathMatch && pathCandidate == nil {
+				tmp := c
+				pathCandidate = &tmp
 			}
-			res.Unlinked = true
-			logger.Info("soinfo unlinked", "path", path)
-			return res, nil
+			if handleMatch {
+				handleCandidates = append(handleCandidates, c)
+			}
 		}
 
 		prevSoinfo = current
 		prevAddr = current + uint64(offsets.Next)
 		current, err = ReadPointer(pid, prevAddr)
 		if err != nil {
+			if pathCandidate != nil || len(handleCandidates) > 0 {
+				logger.Warn("soinfo walk stopped after candidate due to unreadable next pointer", "addr", prevAddr, "error", err)
+				break
+			}
 			return res, fmt.Errorf("read next pointer at %#x: %w", prevAddr, err)
 		}
 	}
@@ -385,5 +491,52 @@ func UnlinkSoinfo(pid int, uid int, payloadPath string, apiLevel int) (SoinfoHid
 	if iterations >= 512 {
 		return res, fmt.Errorf("soinfo walk exceeded %d iterations", iterations)
 	}
-	return res, fmt.Errorf("payload %q not in soinfo list", payloadPath)
+	var selected *candidate
+	if pathCandidate != nil {
+		selected = pathCandidate
+	} else if len(handleCandidates) == 1 {
+		selected = &handleCandidates[0]
+	} else if len(handleCandidates) > 1 {
+		return res, fmt.Errorf("payload %q handle=0x%x matched %d soinfo nodes; refusing ambiguous unlink", payloadPath, payloadHandle, len(handleCandidates))
+	} else {
+		return res, fmt.Errorf("payload %q handle=0x%x not in soinfo list", payloadPath, payloadHandle)
+	}
+	if selected.path == "" || !selected.pathMatch {
+		selected.path = payloadPath
+	}
+	logger.Debug("payload soinfo found", "addr", selected.addr, "path", selected.path, "path_match", selected.pathMatch, "handle_match", selected.handleMatch, "handle", payloadHandle, "handle_off", selected.handleOff)
+
+	targetNext, err := ReadPointer(pid, selected.addr+uint64(offsets.Next))
+	if err != nil {
+		return res, fmt.Errorf("read target next: %w", err)
+	}
+	// bionic keeps both the list head (solist) and the tail pointer
+	// (sonext).  If the payload is currently the tail, only patching
+	// prev->next leaves sonext dangling at the orphaned payload.  A later
+	// app dlopen then appends new soinfos behind that orphan, making them
+	// unreachable from solist; their eventual dlclose aborts with
+	// "soinfo is not in soinfo_list (double unload?)".
+	if sonextAddr != 0 {
+		sonext, err := ReadPointer(pid, sonextAddr)
+		if err != nil {
+			logger.Warn("read sonext failed", "error", err)
+		} else if sonext == selected.addr {
+			if err := WritePointer(pid, sonextAddr, selected.prevSoinfo); err != nil {
+				return res, fmt.Errorf("patch sonext tail: %w", err)
+			}
+			logger.Debug("sonext retargeted", "old", selected.addr, "new", selected.prevSoinfo)
+		}
+	}
+	if selected.prevAddr == 0 {
+		if err := WritePointer(pid, solistAddr, targetNext); err != nil {
+			return res, fmt.Errorf("patch solist head: %w", err)
+		}
+	} else {
+		if err := WritePointer(pid, selected.prevAddr, targetNext); err != nil {
+			return res, fmt.Errorf("patch prev->next: %w", err)
+		}
+	}
+	res.Unlinked = true
+	logger.Info("soinfo unlinked", "path", selected.path, "handle", payloadHandle)
+	return res, nil
 }

@@ -24,6 +24,7 @@ end
 
 local shellcode_stubs = {
 	{ src = "custom_stub.s", bin = "src/custom_stub.bin" },
+	{ src = "custom_stub_direct.s", bin = "src/custom_stub_direct.bin" },
 	{ src = "stage_dlopen.s", bin = "src/stage_dlopen.bin" },
 }
 
@@ -75,7 +76,7 @@ on_build(function(target)
 					.. "refreshes the committed .bin to match.)")
 			end
 		end
-		print("shellcode drift guard: ok (custom_stub/stage_dlopen .bin match .s)")
+		print("shellcode drift guard: ok (custom_stub/custom_stub_direct/stage_dlopen .bin match .s)")
 	else
 		print("shellcode drift guard: skipped (no aarch64-linux-gnu-as/objcopy; install binutils-aarch64-linux-gnu to enable)")
 	end

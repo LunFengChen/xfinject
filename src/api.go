@@ -19,6 +19,7 @@ import (
 type Options struct {
 	PackageName     string
 	LibPaths        []string
+	AppFiles        []AppFileSpec
 	Debug           bool
 	Logcat          bool
 	LogTags         []string
@@ -30,6 +31,16 @@ type Options struct {
 	AutostartArg    string
 }
 
+// AppFileSpec describes an arbitrary device-side file that should be copied
+// into the target app's normal files/ directory before the app process is
+// launched.  This is intentionally generic; callers can use it for config,
+// data, or any other payload companion file without teaching xfinject about a
+// specific injected library.
+type AppFileSpec struct {
+	Source string
+	Name   string
+}
+
 // stringSlice collects a repeatable string flag into an ordered slice, so
 // `-lib a.so -lib b.so` yields ["a.so", "b.so"] in command-line order.
 type stringSlice []string
@@ -37,6 +48,37 @@ type stringSlice []string
 func (s *stringSlice) String() string { return strings.Join(*s, ",") }
 func (s *stringSlice) Set(v string) error {
 	*s = append(*s, v)
+	return nil
+}
+
+type appFileSlice []AppFileSpec
+
+func (s *appFileSlice) String() string {
+	parts := make([]string, 0, len(*s))
+	for _, spec := range *s {
+		if spec.Name != "" {
+			parts = append(parts, spec.Source+":"+spec.Name)
+		} else {
+			parts = append(parts, spec.Source)
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+func (s *appFileSlice) Set(v string) error {
+	src := v
+	name := ""
+	if left, right, ok := strings.Cut(v, ":"); ok {
+		src = left
+		name = right
+	}
+	if src == "" {
+		return fmt.Errorf("empty app-file source")
+	}
+	if name != "" && (name != filepath.Base(name) || strings.Contains(name, "/")) {
+		return fmt.Errorf("app-file destination must be a file name, got %q", name)
+	}
+	*s = append(*s, AppFileSpec{Source: src, Name: name})
 	return nil
 }
 
@@ -111,6 +153,16 @@ func Run(opts Options) (int, error) {
 			}
 		}
 	}
+
+	for i, appFile := range opts.AppFiles {
+		staged, err := stageAppFileCopy(opts.PackageName, appFile)
+		if err != nil {
+			cleanupStaged()
+			return 0, fmt.Errorf("stage app file %d %q: %w", i, appFile.Source, err)
+		}
+		logger.Info("app file staged", "index", i, "path", staged)
+	}
+
 	for i, libPath := range opts.LibPaths {
 		stagedPath, err := stagePayloadCopy(opts.PackageName, libPath)
 		if err != nil {
@@ -121,7 +173,16 @@ func Run(opts Options) (int, error) {
 		stagedPaths = append(stagedPaths, stagedPath)
 	}
 
-	childPid, err := RunInjector(opts.PackageName, stagedPaths, zygotePid, mainActivity, apiLevel, !opts.WaitForLaunch, opts.WaitTimeout, opts.AutostartSymbol, opts.AutostartArg)
+	childPid, err := RunInjector(opts.PackageName, stagedPaths, zygotePid, mainActivity, apiLevel, !opts.WaitForLaunch, opts.WaitTimeout, opts.AutostartSymbol, opts.AutostartArg, StubStageAutoAnonFirst, TrapStrategyJniSetArgV0)
+	if err != nil && strings.Contains(err.Error(), "stage mailbox timeout") && !opts.WaitForLaunch {
+		logger.Warn("file/anonymous stage did not announce; retrying with direct executable code-cave stage", "package", opts.PackageName, "error", err)
+		if stopErr := ForceStopApp(opts.PackageName); stopErr != nil {
+			logger.Debug("force-stop before direct stage retry failed", "package", opts.PackageName, "error", stopErr)
+		} else {
+			_ = WaitForAppGone(opts.PackageName, 2*time.Second)
+		}
+		childPid, err = RunInjector(opts.PackageName, stagedPaths, zygotePid, mainActivity, apiLevel, !opts.WaitForLaunch, opts.WaitTimeout, opts.AutostartSymbol, opts.AutostartArg, StubStageAutoAnonFirst, TrapStrategyDirectStageCave)
+	}
 	if err != nil {
 		cleanupStaged()
 		return childPid, err
@@ -139,7 +200,9 @@ func RunCLI(args []string) int {
 	fs := flag.NewFlagSet("xfinjectd", flag.ContinueOnError)
 	pkgName := fs.String("pkg", "", "target package name (e.g. com.example.app)")
 	var libPaths stringSlice
+	var appFiles appFileSlice
 	fs.Var(&libPaths, "lib", "path to native library to inject (repeatable; injected in order)")
+	fs.Var(&appFiles, "app-file", "copy device-side file into target files/ before launch; format /path/src[:dest_name] (repeatable)")
 	debug := fs.Bool("debug", false, "enable debug logging")
 	logcat := fs.Bool("logcat", false, "stream logcat for the injected child after dlopen")
 	var logTags stringSlice
@@ -179,6 +242,7 @@ func RunCLI(args []string) int {
 	_, err := Run(Options{
 		PackageName:     *pkgName,
 		LibPaths:        []string(libPaths),
+		AppFiles:        []AppFileSpec(appFiles),
 		Debug:           *debug,
 		Logcat:          *logcat,
 		LogTags:         []string(logTags),
@@ -303,16 +367,31 @@ func stopChild(pkgName string, childPid int) {
 	}
 }
 
-// writeIntoAppSandbox writes data as <name> under the target app's data dir
-// when accessible, falling back to /data/local/tmp. The file is chowned to uid
-// so an open() inside the child's untrusted_app SELinux context succeeds
-// without an audit-visible 'granted' line on app_data_file from a foreign path.
+// writeIntoAppSandbox writes data under the target app's normal files/ dir
+// first, because that is the closest match to real app-owned state and gives
+// the child process the right DAC + SELinux expectations for open()/dlopen().
+// We keep the older app-root and /data/local/tmp locations only as fallbacks for
+// unusual packages/devices, and log which path was selected.
 func writeIntoAppSandbox(pkgName, name string, data []byte, perm os.FileMode, uid int) (string, error) {
-	for _, dir := range []string{fmt.Sprintf("/data/data/%s", pkgName), "/data/local/tmp"} {
+	dirs := []string{
+		fmt.Sprintf("/data/user/0/%s/files", pkgName),
+		fmt.Sprintf("/data/data/%s/files", pkgName),
+		fmt.Sprintf("/data/data/%s", pkgName),
+		"/data/local/tmp",
+	}
+	for _, dir := range dirs {
 		dst := filepath.Join(dir, name)
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			logger.Debug("mkdir failed", "path", dir, "error", err)
 			continue
+		}
+		if uid > 0 {
+			if err := syscall.Chown(dir, uid, -1); err != nil {
+				logger.Debug("chown dir failed", "path", dir, "uid", uid, "error", err)
+			}
+		}
+		if err := restoreconPath(dir); err != nil {
+			logger.Debug("restorecon dir failed", "path", dir, "error", err)
 		}
 		if err := os.WriteFile(dst, data, perm); err != nil {
 			logger.Debug("write failed", "path", dst, "error", err)
@@ -323,9 +402,84 @@ func writeIntoAppSandbox(pkgName, name string, data []byte, perm os.FileMode, ui
 				logger.Debug("chown failed", "path", dst, "uid", uid, "error", err)
 			}
 		}
+		if err := os.Chmod(dst, perm); err != nil {
+			logger.Debug("chmod failed", "path", dst, "perm", perm, "error", err)
+		}
+		if err := restoreconPath(dst); err != nil {
+			logger.Debug("restorecon failed", "path", dst, "error", err)
+		}
+		logger.Debug("sandbox file written", "path", dst)
 		return dst, nil
 	}
 	return "", fmt.Errorf("all staging directories failed for %s", name)
+}
+
+func writeStageIntoShortAppDir(pkgName string, data []byte, uid int) (string, error) {
+	name := "s"
+	dirs := []string{
+		fmt.Sprintf("/data/user/0/%s/files/f", pkgName),
+		fmt.Sprintf("/data/data/%s/files/f", pkgName),
+		// Fallback for very long package names where the stub's 60-byte path
+		// slot cannot fit ".../files/f/s". Still app-private and app-owned.
+		fmt.Sprintf("/data/user/0/%s/f", pkgName),
+	}
+	var lastErr error
+	for _, dir := range dirs {
+		dst := filepath.Join(dir, name)
+		if len(dst)+1 > STUB_STAGE_PATH_SIZE {
+			lastErr = fmt.Errorf("stage path %s too long for stub slot", dst)
+			logger.Debug("stage path too long", "path", dst, "max", STUB_STAGE_PATH_SIZE-1)
+			continue
+		}
+		if err := writeStageFile(dst, data, uid); err != nil {
+			lastErr = err
+			logger.Debug("write short stage failed", "path", dst, "error", err)
+			continue
+		}
+		logger.Debug("short stage written", "path", dst)
+		return dst, nil
+	}
+	if lastErr != nil {
+		return "", lastErr
+	}
+	return "", fmt.Errorf("no stage directory candidate for %s", pkgName)
+}
+
+func writeStageFile(dst string, data []byte, uid int) error {
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("mkdir stage dir %s: %w", dir, err)
+	}
+	if uid > 0 {
+		if err := syscall.Chown(dir, uid, -1); err != nil {
+			logger.Debug("chown stage dir failed", "path", dir, "uid", uid, "error", err)
+		}
+	}
+	if err := restoreconPath(dir); err != nil {
+		logger.Debug("restorecon stage dir failed", "path", dir, "error", err)
+	}
+	if err := os.WriteFile(dst, data, 0755); err != nil {
+		return fmt.Errorf("write stage %s: %w", dst, err)
+	}
+	if uid > 0 {
+		if err := syscall.Chown(dst, uid, -1); err != nil {
+			logger.Debug("chown stage failed", "path", dst, "uid", uid, "error", err)
+		}
+	}
+	if err := os.Chmod(dst, 0755); err != nil {
+		logger.Debug("chmod stage failed", "path", dst, "error", err)
+	}
+	if err := restoreconPath(dst); err != nil {
+		logger.Debug("restorecon stage failed", "path", dst, "error", err)
+	}
+	return nil
+}
+
+func restoreconPath(path string) error {
+	if _, err := os.Stat("/system/bin/restorecon"); err == nil {
+		return exec.Command("/system/bin/restorecon", path).Run()
+	}
+	return exec.Command("restorecon", path).Run()
 }
 
 // randomChromiumName returns an innocuous chromium-cache-style file name with
@@ -352,4 +506,22 @@ func stagePayloadCopy(pkgName string, srcPath string) (string, error) {
 		return "", err
 	}
 	return writeIntoAppSandbox(pkgName, name, payload, 0644, GetAppUID(pkgName))
+}
+
+func stageAppFileCopy(pkgName string, spec AppFileSpec) (string, error) {
+	if spec.Source == "" {
+		return "", fmt.Errorf("empty source")
+	}
+	data, err := os.ReadFile(spec.Source)
+	if err != nil {
+		return "", fmt.Errorf("read source file %q: %w", spec.Source, err)
+	}
+	name := spec.Name
+	if name == "" {
+		name = filepath.Base(spec.Source)
+	}
+	if name == "." || name == "/" || name != filepath.Base(name) {
+		return "", fmt.Errorf("invalid destination name %q", name)
+	}
+	return writeIntoAppSandbox(pkgName, name, data, 0600, GetAppUID(pkgName))
 }
