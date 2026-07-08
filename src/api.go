@@ -174,8 +174,8 @@ func Run(opts Options) (int, error) {
 	}
 
 	childPid, err := RunInjector(opts.PackageName, stagedPaths, zygotePid, mainActivity, apiLevel, !opts.WaitForLaunch, opts.WaitTimeout, opts.AutostartSymbol, opts.AutostartArg, StubStageAutoAnonFirst, TrapStrategyJniSetArgV0)
-	if err != nil && strings.Contains(err.Error(), "stage mailbox timeout") && !opts.WaitForLaunch {
-		logger.Warn("file/anonymous stage did not announce; retrying with direct executable code-cave stage", "package", opts.PackageName, "error", err)
+	if err != nil && shouldRetryDirectStage(err) && !opts.WaitForLaunch {
+		logger.Warn("file/anonymous stage unavailable; retrying with direct executable code-cave stage", "package", opts.PackageName, "error", err)
 		if stopErr := ForceStopApp(opts.PackageName); stopErr != nil {
 			logger.Debug("force-stop before direct stage retry failed", "package", opts.PackageName, "error", stopErr)
 		} else {
@@ -192,6 +192,15 @@ func Run(opts Options) (int, error) {
 		streamLogcat(opts.PackageName, childPid, opts.LogTags)
 	}
 	return childPid, nil
+}
+
+func shouldRetryDirectStage(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "stage mailbox timeout") ||
+		strings.Contains(msg, "stage path") && strings.Contains(msg, "too long for stub slot")
 }
 
 // RunCLI keeps the original command-line UX while allowing the implementation
