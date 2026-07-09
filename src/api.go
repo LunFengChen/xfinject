@@ -82,6 +82,22 @@ func (s *appFileSlice) Set(v string) error {
 	return nil
 }
 
+func parseNamedSource(v string, flagName string) (AppFileSpec, error) {
+	src := v
+	name := ""
+	if left, right, ok := strings.Cut(v, ":"); ok {
+		src = left
+		name = right
+	}
+	if src == "" {
+		return AppFileSpec{}, fmt.Errorf("empty %s source", flagName)
+	}
+	if name != "" && (name != filepath.Base(name) || strings.Contains(name, "/")) {
+		return AppFileSpec{}, fmt.Errorf("%s destination must be a file name, got %q", flagName, name)
+	}
+	return AppFileSpec{Source: src, Name: name}, nil
+}
+
 // InjectByPackage is the small library entry point used by wrappers/daemons.
 // It injects libPaths into a freshly-started target package and returns the
 // child pid that loaded the payloads.
@@ -210,7 +226,7 @@ func RunCLI(args []string) int {
 	pkgName := fs.String("pkg", "", "target package name (e.g. com.example.app)")
 	var libPaths stringSlice
 	var appFiles appFileSlice
-	fs.Var(&libPaths, "lib", "path to native library to inject (repeatable; injected in order)")
+	fs.Var(&libPaths, "lib", "path to native library to inject (repeatable; injected in order); optional /path/src:dest_name keeps a stable staged file name")
 	fs.Var(&appFiles, "app-file", "copy device-side file into target files/ before launch; format /path/src[:dest_name] (repeatable)")
 	debug := fs.Bool("debug", false, "enable debug logging")
 	logcat := fs.Bool("logcat", false, "stream logcat for the injected child after dlopen")
@@ -504,15 +520,25 @@ func randomChromiumName() (string, error) {
 
 // stagePayloadCopy copies the user-supplied payload into the app sandbox so
 // the stage's dlopen() inside the child can open it cleanly.  Only the COPY is
-// ever referenced; the user's source file is never touched.
+// ever referenced; the user's source file is never touched.  By default the
+// staged name is randomized; callers that need a paired sidecar file (for
+// example Frida Gadget's libfoo.so + libfoo.config.so convention) may pass
+// /path/src.so:libfoo.so to keep the staged basename stable.
 func stagePayloadCopy(pkgName string, srcPath string) (string, error) {
-	payload, err := os.ReadFile(srcPath)
-	if err != nil {
-		return "", fmt.Errorf("read source payload %q: %w", srcPath, err)
-	}
-	name, err := randomChromiumName()
+	spec, err := parseNamedSource(srcPath, "lib")
 	if err != nil {
 		return "", err
+	}
+	payload, err := os.ReadFile(spec.Source)
+	if err != nil {
+		return "", fmt.Errorf("read source payload %q: %w", spec.Source, err)
+	}
+	name := spec.Name
+	if name == "" {
+		name, err = randomChromiumName()
+		if err != nil {
+			return "", err
+		}
 	}
 	return writeIntoAppSandbox(pkgName, name, payload, 0644, GetAppUID(pkgName))
 }
