@@ -216,6 +216,7 @@ func shouldRetryDirectStage(err error) bool {
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "stage mailbox timeout") ||
+		strings.Contains(msg, "trap patch size") && strings.Contains(msg, "exceeds symbol") ||
 		strings.Contains(msg, "stage path") && strings.Contains(msg, "too long for stub slot")
 }
 

@@ -22,6 +22,11 @@ func TestShouldRetryDirectStage(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "trap symbol too small",
+			err:  errors.New("trap patch size 368 exceeds symbol _Z27android_os_Process_setArgV0P7_JNIEnvP8_jobjectP8_jstring size 160 in /system/lib64/libandroid_runtime.so"),
+			want: true,
+		},
+		{
 			name: "other error",
 			err:  errors.New("resolve dlopen failed"),
 			want: false,

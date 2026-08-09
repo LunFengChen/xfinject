@@ -37,8 +37,9 @@ var stageDlopenBin []byte
 // edit either source, reassemble the .bin and update the constants from
 // `objdump -D` of the new bin.
 const (
-	CUSTOM_PID_PATCH_OFF = 0x1c
-	CUSTOM_TRAP_SIZE     = 368
+	CUSTOM_PID_PATCH_OFF    = 0x1c
+	CUSTOM_TRAP_SIZE        = 368
+	DIRECT_CUSTOM_TRAP_SIZE = 0x8c
 
 	STUB_ORIG_HOOK_OFF   = 0x134
 	STUB_STAGE_MODE_OFF  = 0x70
@@ -169,8 +170,11 @@ func BuildDirectStageStubShellcode(zygotePid int, origHookAddr uint64, stageCode
 	if len(customStubDirectBin) != CUSTOM_TRAP_SIZE {
 		return nil, fmt.Errorf("direct custom stub binary size mismatch: got %d want %d", len(customStubDirectBin), CUSTOM_TRAP_SIZE)
 	}
-	trap := make([]byte, len(customStubDirectBin))
-	copy(trap, customStubDirectBin)
+	if DIRECT_CUSTOM_TRAP_SIZE > len(customStubDirectBin) {
+		return nil, fmt.Errorf("direct custom stub compact size mismatch: got %d want <= %d", DIRECT_CUSTOM_TRAP_SIZE, len(customStubDirectBin))
+	}
+	trap := make([]byte, DIRECT_CUSTOM_TRAP_SIZE)
+	copy(trap, customStubDirectBin[:DIRECT_CUSTOM_TRAP_SIZE])
 	binary.LittleEndian.PutUint32(trap[CUSTOM_PID_PATCH_OFF:], 0x52800001|(uint32(zygotePid&0xffff)<<5))
 	binary.LittleEndian.PutUint64(trap[DIRECT_STUB_ORIG_HOOK_OFF:], origHookAddr)
 	binary.LittleEndian.PutUint64(trap[DIRECT_STUB_STAGE_CODE_OFF:], stageCodeAddr)

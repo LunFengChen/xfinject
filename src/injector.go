@@ -203,6 +203,11 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 	trapPatchSize := CUSTOM_TRAP_SIZE
 	codePatchSize := CUSTOM_TRAP_SIZE
 	if trapStrategy == TrapStrategyDirectStageCave {
+		// Android 9-era libandroid_runtime builds can expose a setArgV0 symbol
+		// smaller than the full file-backed 368-byte stub. The direct-stage trap
+		// only needs the compact branch/mailbox body; the 4 KB dlopen stage lives
+		// in a separate executable code cave.
+		trapPatchSize = DIRECT_CUSTOM_TRAP_SIZE
 		codeSymbol = directStageCaveSymbol
 		codePatchSize = DLOPEN_STAGE_SIZE
 	}

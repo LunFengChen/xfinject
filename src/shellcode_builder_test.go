@@ -73,8 +73,8 @@ func TestBuildDirectStageStubShellcode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildDirectStageStubShellcode: %v", err)
 	}
-	if len(trap) != CUSTOM_TRAP_SIZE {
-		t.Fatalf("direct trap size = %d, want %d", len(trap), CUSTOM_TRAP_SIZE)
+	if len(trap) != DIRECT_CUSTOM_TRAP_SIZE {
+		t.Fatalf("direct trap size = %d, want %d", len(trap), DIRECT_CUSTOM_TRAP_SIZE)
 	}
 	if got := binary.LittleEndian.Uint64(trap[DIRECT_STUB_ORIG_HOOK_OFF:]); got != origHook {
 		t.Fatalf("direct orig hook patch = %#x", got)
