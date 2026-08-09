@@ -230,11 +230,9 @@ func findPayloadVmaRanges(pid int, payloadPath string) ([]payloadVmaRange, error
 	return result, nil
 }
 
-// vmaHideProcPath is the kernel module's control file. Its presence is what the
-// "auto" mode autodetects.
-// vmaHideActive gates new xfvmahide entries for this run. Resolved once at
-// startup by SetVmaHideMode from the --vma-hide flag. When false, hideVma is a
-// silent no-op and the injector leaves the payload's VMAs visible in
+// vmaHideActive gates new KPM hide entries for this run. Resolved once at
+// startup by SetVmaHideMode from the --vma-hide flag. When false, hideProcessVma
+// is a silent no-op and the injector leaves the payload's VMAs visible in
 // /proc/<pid>/maps (soinfo unlinking still happens — it is independent of the
 // kernel module). clearHiddenVmasForUID also has a forced cleanup mode for stale
 // kernel-global entries left by earlier runs, even when this run disabled hide.
@@ -246,20 +244,33 @@ var vmaHideActive bool
 // stealth assumption no longer holds.
 var vmaHideStrict bool
 
-// VmaHideUsable reports whether xfvmahide KPM hiding is currently active, so
-// callers can skip the work and the (otherwise misleading) "hidden" logging.
+// vmaHideModuleName is the loaded xfqtrace-hide KPM module. It uses the
+// session/payload registry ABI for sessions, payload ranges and view filtering.
+var vmaHideModuleName = kpXfqtraceHideModuleName
+var vmaHideRegistry = true
+
+// VmaHideUsable reports whether KPM VMA hiding is currently active, so callers
+// can skip the work and the (otherwise misleading) "hidden" logging.
 func VmaHideUsable() bool { return vmaHideActive }
 
 // VmaHideStrict reports whether hiding was explicitly demanded (--vma-hide=always),
 // so the caller can treat degraded hiding as an error rather than a soft notice.
 func VmaHideStrict() bool { return vmaHideStrict }
 
+func setVmaHideBackendFromProbe() bool {
+	name, registry, ok := kpSelectVmaHideBackend()
+	vmaHideModuleName = name
+	vmaHideRegistry = registry
+	return ok
+}
+
 // SetVmaHideMode resolves the --vma-hide mode and records whether the injector
-// will use xfvmahide: "never" forces it off, "always" forces it on, and
-// "auto" enables it only when KernelPatch is ready and xfvmahide is already loaded.
-// It never fails — under "always" with the module absent, later control calls just
-// warn rather than aborting the injection.
+// will use a KernelPatch maps-hiding backend: "never" forces it off, "always"
+// forces it on, and "auto" enables it only when KernelPatch is ready and a
+// supported module is already loaded. It never fails — under "always" with the
+// module absent, later control calls just warn rather than aborting injection.
 func SetVmaHideMode(mode string) {
+	vmaHideStrict = false
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "never":
 		vmaHideActive = false
@@ -267,54 +278,90 @@ func SetVmaHideMode(mode string) {
 	case "always":
 		vmaHideActive = true
 		vmaHideStrict = true
-		logger.Info("vma_hide", "mode", "always", "active", true)
+		setVmaHideBackendFromProbe()
+		logger.Info("vma_hide", "mode", "always", "active", true, "module", vmaHideModuleName, "registry", vmaHideRegistry)
 	default:
 		if mode != "" && mode != "auto" {
 			logger.Warn("unknown --vma-hide value, falling back to auto", "value", mode)
 		}
-		vmaHideActive = kpXfvmahideAvailable()
-		logger.Info("vma_hide", "mode", "auto", "active", vmaHideActive)
+		vmaHideActive = setVmaHideBackendFromProbe()
+		logger.Info("vma_hide", "mode", "auto", "active", vmaHideActive, "module", vmaHideModuleName, "registry", vmaHideRegistry)
 	}
 }
 
-// hideVma adds a per-UID hide entry to xfvmahide KPM via KernelPatch supercall.
-// The module filters this range out of /proc/<pid>/maps and /proc/<pid>/smaps
-// for processes running as `uid`. Root reads are never filtered, so xfinject
-// itself still sees the live mapping. A no-op when vma_hide is inactive.
-func hideVma(uid int, base uint64, end uint64) error {
-	if !vmaHideActive {
+func vmaHideCtl(args string) (string, error) {
+	return kpKpmControl(vmaHideModuleName, args)
+}
+
+func registerVmaHideSession(pid int, uid int, pkg string) error {
+	if !vmaHideActive || !vmaHideRegistry {
 		return nil
 	}
-	_, err := kpKpmControl(kpDefaultModuleName, fmt.Sprintf("add %d 0x%x 0x%x", uid, base, end))
+	_, err := vmaHideCtl(fmt.Sprintf("session add %d %d %s", pid, uid, pkg))
 	if err != nil {
-		return fmt.Errorf("xfvmahide add uid=%d start=0x%x end=0x%x: %w", uid, base, end, err)
+		return fmt.Errorf("%s session add pid=%d uid=%d package=%s: %w", vmaHideModuleName, pid, uid, pkg, err)
 	}
 	return nil
 }
 
-// clearHiddenVmasForUID wipes xfvmahide entries belonging to one app UID. Normal
-// calls follow vmaHideActive; force=true is used at injection start to clear
-// stale KPM state from previous runs before any stage-map scanning relies on
-// /proc/<pid>/maps being complete.
-func clearHiddenVmasForUID(uid int, force bool) error {
-	if !vmaHideActive && (!force || !kpXfvmahideAvailable()) {
+func vmaHidePayloadTag(payloadPath string) string {
+	tag := filepath.Base(payloadPath)
+	if tag == "." || tag == string(filepath.Separator) || tag == "" {
+		tag = "payload"
+	}
+	tag = strings.NewReplacer(" ", "_", "\t", "_", "\n", "_", "\r", "_", ":", "_", ",", "_").Replace(tag)
+	if len(tag) > 80 {
+		tag = tag[:80]
+	}
+	return tag
+}
+
+// hideProcessVma adds one VMA range to xfqtrace-hide's session/payload
+// registry so later signal/shadow stages can associate VMAs with the traced
+// process.
+func hideProcessVma(pid int, uid int, base uint64, end uint64, tag string) error {
+	if !vmaHideActive {
 		return nil
 	}
-	_, err := kpKpmControl(kpDefaultModuleName, fmt.Sprintf("clear %d", uid))
+	if tag == "" {
+		tag = "payload"
+	}
+	if pid <= 0 {
+		return fmt.Errorf("%s payload add needs pid for start=0x%x end=0x%x tag=%s", vmaHideModuleName, base, end, tag)
+	}
+	_, err := vmaHideCtl(fmt.Sprintf("payload add %d 0x%x 0x%x %s", pid, base, end, tag))
 	if err != nil {
-		return fmt.Errorf("xfvmahide clear uid=%d: %w", uid, err)
+		return fmt.Errorf("%s payload add pid=%d start=0x%x end=0x%x tag=%s: %w", vmaHideModuleName, pid, base, end, tag, err)
+	}
+	return nil
+}
+
+// clearHiddenVmasForUID wipes KPM entries belonging to one app UID. Normal calls
+// follow vmaHideActive; force=true is used at injection start to clear stale KPM
+// state from previous runs before any stage-map scanning relies on /proc/<pid>/maps
+// being complete.
+func clearHiddenVmasForUID(uid int, force bool) error {
+	if !vmaHideActive && !force {
+		return nil
+	}
+	if !vmaHideActive && !setVmaHideBackendFromProbe() {
+		return nil
+	}
+	_, err := vmaHideCtl(fmt.Sprintf("clear %d", uid))
+	if err != nil {
+		return fmt.Errorf("%s clear uid=%d: %w", vmaHideModuleName, uid, err)
 	}
 	return nil
 }
 
 // SoinfoHideResult reports what UnlinkSoinfo accomplished for one payload, so the
 // caller can render an accurate terminal status instead of an unconditional
-// "cloaked". VmaActive mirrors whether xfvmahide was in use this run; when
+// "cloaked". VmaActive mirrors whether xfqtrace-hide was in use this run; when
 // false the payload's VMAs are intentionally left visible and VmaRanges/VmaHidden
 // stay zero.
 type SoinfoHideResult struct {
 	Unlinked  bool // soinfo patched out of the linker solist
-	VmaActive bool // /proc/vma_hide in use for this run
+	VmaActive bool // xfqtrace-hide KPM active for this run
 	VmaRanges int  // payload VMA ranges discovered
 	VmaHidden int  // ranges successfully hidden (== VmaRanges on full success)
 }
@@ -343,7 +390,7 @@ func hidePayloadVmas(pid int, uid int, payloadPath string, res *SoinfoHideResult
 		if vr.End > vmaEnd {
 			vmaEnd = vr.End
 		}
-		if err := hideVma(uid, vr.Start, vr.End); err != nil {
+		if err := hideProcessVma(pid, uid, vr.Start, vr.End, vmaHidePayloadTag(payloadPath)); err != nil {
 			logger.Warn("vma_hide failed", "start", vr.Start, "end", vr.End, "error", err)
 		} else {
 			logger.Debug("vma hidden", "start", vr.Start, "end", vr.End, "perms", vr.Perms)
@@ -356,7 +403,7 @@ func hidePayloadVmas(pid int, uid int, payloadPath string, res *SoinfoHideResult
 
 // UnlinkSoinfo finds the payload on the linker's solist, hides every VMA
 // belonging to it (file-backed segments + linker guard pages + [anon:.bss])
-// from the app's UID via xfvmahide, then patches it out of the linked
+// from the app's UID via xfqtrace-hide, then patches it out of the linked
 // list so dl_iterate_phdr no longer sees it. The returned SoinfoHideResult lets
 // the caller report honestly whether hiding fully succeeded; a returned error is
 // a hard failure of the unlink itself (the payload could not be located/patched).

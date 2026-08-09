@@ -186,7 +186,7 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 	// Clear any stale per-UID entries from a previous injection into this app.
 	// This is intentionally forced even when the current run has --vma-hide=never:
 	// KPM state is kernel-global and may outlive the previous xfinject process,
-	// so an old xfvmahide entry can hide the newly-created stage mapping from
+	// so an old xfqtrace-hide entry can hide the newly-created stage mapping from
 	// /proc/<pid>/maps before this run has opted into hiding anything.
 	if err := clearHiddenVmasForUID(targetUID, true); err != nil {
 		logger.Debug("clear stale vma_hide", "uid", targetUID, "error", err)
@@ -691,6 +691,11 @@ stageDetectLoop:
 					childPid = pid
 					childMailboxAddr = candidateMailbox
 					childStageCodeAddr = candidateStageCode
+					if err := registerVmaHideSession(childPid, targetUID, pkgName); err != nil {
+						logger.Warn("vma_hide session register failed (non-fatal)", "child_pid", childPid, "uid", targetUID, "error", err)
+					} else if VmaHideUsable() && vmaHideRegistry {
+						logger.Info("vma_hide session registered", "child_pid", childPid, "uid", targetUID, "package", pkgName, "module", vmaHideModuleName)
+					}
 					logger.Info("stage child accepted",
 						"child_pid", childPid,
 						"mailbox", childMailboxAddr,
@@ -816,7 +821,7 @@ stageDetectLoop:
 		stageHideNeed, stageHideOK := 1, 0
 		mailboxBase := childMailboxAddr - DLOPEN_STAGE_MAILBOX_OFF
 		mailboxEnd := mailboxBase + STAGE_REGION_SIZE
-		if err := hideVma(targetUID, mailboxBase, mailboxEnd); err != nil {
+		if err := hideProcessVma(childPid, targetUID, mailboxBase, mailboxEnd, "stage-mailbox"); err != nil {
 			logger.Warn("stage mailbox vma_hide failed (non-fatal)", "error", err)
 		} else {
 			stageHideOK++
@@ -825,7 +830,7 @@ stageDetectLoop:
 		if childStageCodeAddr != 0 && trapStrategy != TrapStrategyDirectStageCave {
 			stageHideNeed++
 			stageCodeEnd := childStageCodeAddr + DLOPEN_STAGE_SIZE
-			if err := hideVma(targetUID, childStageCodeAddr, stageCodeEnd); err != nil {
+			if err := hideProcessVma(childPid, targetUID, childStageCodeAddr, stageCodeEnd, "stage-code"); err != nil {
 				logger.Warn("stage code vma_hide failed (non-fatal)", "error", err, "stage_code", childStageCodeAddr)
 			} else {
 				stageHideOK++

@@ -39,7 +39,7 @@ type Request struct {
 }
 
 // HideRequest reserves the service contract for kernel-side maps hiding.
-// The current backend is xfvmahide KPM, driven through KernelPatch supercall.
+// The backend is xfqtrace-hide KPM.
 type HideRequest struct {
 	Enabled     bool   `json:"enabled,omitempty"`
 	Mode        string `json:"mode,omitempty"` // "none" | "kpm"
@@ -301,7 +301,7 @@ type ProcKPMClient struct {
 
 func (c ProcKPMClient) path() string {
 	if c.Path == "" {
-		return "xfvmahide:kpm"
+		return "xfqtrace-hide:kpm"
 	}
 	return c.Path
 }

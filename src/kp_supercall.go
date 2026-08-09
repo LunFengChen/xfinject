@@ -9,17 +9,18 @@ import (
 )
 
 const (
-	kpSupercallNR       = 45
-	kpMajor             = 0
-	kpMinor             = 13
-	kpPatch             = 2
-	kpMagicTag          = 0x1158
-	kpCmdHello          = 0x1000
-	kpCmdKpmControl     = 0x1022
-	kpCmdKpmList        = 0x1031
-	kpHelloMagic        = 0x11581158
-	kpDefaultModuleName = "xfvmahide"
-	kpDefaultSuperkey   = "xiaofeng777"
+	kpSupercallNR            = 45
+	kpMajor                  = 0
+	kpMinor                  = 13
+	kpPatch                  = 2
+	kpMagicTag               = 0x1158
+	kpCmdHello               = 0x1000
+	kpCmdKpmControl          = 0x1022
+	kpCmdKpmList             = 0x1031
+	kpHelloMagic             = 0x11581158
+	kpXfqtraceHideModuleName = "xfqtrace-hide"
+	kpDefaultModuleName      = kpXfqtraceHideModuleName
+	kpDefaultSuperkey        = "xiaofeng777"
 )
 
 func kpSuperkey() string {
@@ -98,12 +99,23 @@ func kpKpmControl(name string, ctlArgs string) (string, error) {
 	return strings.TrimRight(string(buf), "\x00\n"), nil
 }
 
-func kpXfvmahideAvailable() bool {
+func kpKpmModuleAvailable(name string) bool {
 	if !kpReady() {
 		return false
 	}
 	// Probe the exact module we need instead of relying on the generic KPM list
-	// output shape. If ctl0("list") succeeds, xfvmahide is present and usable.
-	_, err := kpKpmControl(kpDefaultModuleName, "list")
+	// output shape. If ctl0("list") succeeds, the module is present and usable.
+	_, err := kpKpmControl(name, "list")
 	return err == nil
+}
+
+func kpXfqtraceHideAvailable() bool {
+	return kpKpmModuleAvailable(kpXfqtraceHideModuleName)
+}
+
+func kpSelectVmaHideBackend() (name string, registry bool, ok bool) {
+	if override := strings.TrimSpace(os.Getenv("XFINJECT_KPM_MODULE")); override != "" {
+		return override, override == kpXfqtraceHideModuleName, kpKpmModuleAvailable(override)
+	}
+	return kpXfqtraceHideModuleName, true, kpXfqtraceHideAvailable()
 }
