@@ -644,6 +644,33 @@ stageDetectLoop:
 					}
 					nameOK := argvErr == nil && processNameMatchesPackage(argv0, pkgName)
 					uidMatches := uidOK && targetUID > 0 && procUID == targetUID
+					// 多进程 app（闲鱼/快手/shopee 等）：第一个 fork 往往是
+					// :channel/:push/:widgetProvider 等子进程，而目标 so 的函数在
+					// 主进程里执行。payload 必须进主进程——明确识别为子进程
+					// （argv0 == pkgName:xxx）时拒绝并继续等下一个 fork；
+					// argv0 不可见（protected app）时仍按 UID 兜底接受。
+					isSubProc := argvErr == nil && argv0 != pkgName &&
+						strings.HasPrefix(argv0, pkgName+":")
+					if uidMatches && isSubProc {
+						if !IsProcessAlive(pid) {
+							logger.Debug("sub-process stage child exited before reject",
+								"child_pid", pid, "argv0", argv0)
+							continue stageDetectLoop
+						}
+						if err := WriteMem(pid, candidateMailbox+stageGateSlot, uint64Bytes(stageGateReject)); err != nil {
+							if !IsProcessAlive(pid) {
+								logger.Debug("sub-process stage child exited before reject gate write",
+									"child_pid", pid, "argv0", argv0, "error", err)
+								continue stageDetectLoop
+							}
+							return pid, fmt.Errorf("reject sub-process stage child: %w", err)
+						}
+						logger.Debug("stage child rejected (sub-process; waiting for main process)",
+							"child_pid", pid,
+							"argv0", argv0,
+						)
+						continue stageDetectLoop
+					}
 					if !uidMatches {
 						if !IsProcessAlive(pid) {
 							logger.Debug("stage child exited before target uid match",
@@ -803,7 +830,28 @@ stageDetectLoop:
 	vmaRangesTotal, vmaHiddenTotal := 0, 0
 	for i, libPath := range libPaths {
 		if trapStrategy == TrapStrategyDirectStageCave {
-			logger.Debug("direct stage keeps payload soinfo linked for early constructor/runtime discovery", "index", i, "payload", libPath)
+			logger.Debug("direct stage keeps payload soinfo linked; hiding payload vmas only", "index", i, "payload", libPath)
+			hr := SoinfoHideResult{VmaActive: vmaHideActive}
+			hidePayloadVmas(childPid, targetUID, libPath, &hr)
+			vmaRangesTotal += hr.VmaRanges
+			vmaHiddenTotal += hr.VmaHidden
+			// 延迟 unlink：cave 早期 linker 未稳，等 app 主 so 装载完后再摘链
+			// （约 +800ms，赶在 SG 首轮反篡改检查 ~1.9s 之前）。内联 sleep 保证
+			// CLI 退出前完成。
+			time.Sleep(800 * time.Millisecond)
+			if IsProcessAlive(childPid) {
+				hr2, err := UnlinkSoinfoByHandle(childPid, targetUID, libPath, payloadHandles[i], apiLevel)
+				if err != nil {
+					logger.Warn("delayed soinfo unlink failed (non-fatal)", "payload", libPath, "error", err)
+				} else {
+					if hr2.Unlinked {
+						soinfoUnlinked++
+					}
+					logger.Info("delayed soinfo unlink done", "payload", libPath, "unlinked", hr2.Unlinked, "vmas_hidden", fmt.Sprintf("%d/%d", hr2.VmaHidden, hr2.VmaRanges))
+				}
+			} else {
+				logger.Debug("delayed unlink skipped: child gone", "pid", childPid)
+			}
 			continue
 		}
 		hr, err := UnlinkSoinfoByHandle(childPid, targetUID, libPath, payloadHandles[i], apiLevel)
