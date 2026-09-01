@@ -9,6 +9,26 @@ child process exposes **no observable artifact** of injection through `/proc/sel
 `/proc/self/smaps`, the linker's `solist`, byte-level content hashes of patched system
 libraries, the on-disk staging directory, or open file descriptors.
 
+The CLI also accepts process selectors:
+
+```bash
+# Select a particular zygote child created during this injection run.
+./xfinjectd -pkg com.example.app -pid <new-child-pid> -lib /path/libpayload.so
+
+# Select the main process or a named Android subprocess.
+./xfinjectd -pkg com.example.app -process-name com.example.app:remote -lib /path/libpayload.so
+```
+
+These selectors narrow the stage-candidate acceptance scan; they do not turn the
+zygote-stage injector into an arbitrary existing-process attach. A PID must be a
+new child of the selected zygote during this run. Injecting an already-running
+PID requires a separate remote-thread/process-hijack backend and is intentionally
+not claimed by this no-`ptrace` stage path.
+
+On Android builds where the `setArgV0` symbol is smaller than the full stage stub,
+xfinject now detects that before patching and selects the compact direct-stage
+code-cave path, avoiding a late `trap patch size 368 exceeds symbol` failure.
+
 ---
 
 ## Threat model
