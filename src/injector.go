@@ -159,7 +159,8 @@ func processNameMatchesPackage(argv0, pkgName string) bool {
 }
 
 // RunInjector orchestrates the stub-and-stage injection:
-//   - patches a 368-byte stub at zygote's setArgV0;
+//   - patches setArgV0 with either the full stub or a compact direct-stage trap,
+//     selected from the real symbol size before writing;
 //   - unrelated forks tail-call the real setArgV0 unchanged;
 //   - on the first matching fork, the stub creates a RW mailbox, maps the stage
 //     file RX and branches to it with x16 = mailbox;
