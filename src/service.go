@@ -22,6 +22,8 @@ const (
 // only when the allowlist explicitly permits debug prefixes.
 type Request struct {
 	PackageName     string      `json:"package"`
+	TargetPID       int         `json:"pid,omitempty"`
+	ProcessName     string      `json:"process_name,omitempty"`
 	PayloadID       string      `json:"payload_id,omitempty"`
 	PayloadIDs      []string    `json:"payload_ids,omitempty"`
 	PayloadPath     string      `json:"payload_path,omitempty"`
@@ -163,6 +165,8 @@ func RunRequest(req Request, allow *Allowlist) (*Result, error) {
 	}
 	childPid, err := Run(Options{
 		PackageName:     req.PackageName,
+		TargetPID:       req.TargetPID,
+		ProcessName:     req.ProcessName,
 		LibPaths:        payloads,
 		Debug:           req.Debug,
 		Logcat:          req.Logcat,
