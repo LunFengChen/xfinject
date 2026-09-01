@@ -173,7 +173,7 @@ func processNameMatchesPackage(argv0, pkgName string) bool {
 // libPaths are loaded in the given order into the single trapped child.
 // apiLevel selects the right soinfo struct offsets for the running Android
 // version (resolved at startup via getprop ro.build.version.sdk).
-func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity string, apiLevel int, launchActivity bool, waitTimeout time.Duration, autostartSymbol, autostartArg string, stageMode StubStageMode, trapStrategy TrapStrategy) (int, error) {
+func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity string, apiLevel int, launchActivity bool, waitTimeout time.Duration, autostartSymbol, autostartArg string, stageMode StubStageMode, trapStrategy TrapStrategy, targetPID int, processName string) (int, error) {
 	startedAt := time.Now()
 	logger.Info("stage injector start", "package", pkgName, "api", apiLevel, "trap", trapStrategy.String())
 
@@ -202,11 +202,21 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 	codeSymbol := jniSetArgV0Symbol
 	trapPatchSize := CUSTOM_TRAP_SIZE
 	codePatchSize := CUSTOM_TRAP_SIZE
+	if trapSize, sizeErr := FindSymbolSize(libAndroidPath, trapSymbol); sizeErr == nil {
+		selected, selectErr := chooseTrapStrategy(trapStrategy, trapSize)
+		if selectErr != nil {
+			return 0, selectErr
+		}
+		if selected != trapStrategy {
+			logger.Info("setArgV0 symbol too small; selecting compact direct-stage trap before patch",
+				"symbol_size", trapSize, "full_stub_size", CUSTOM_TRAP_SIZE)
+		}
+		trapStrategy = selected
+	}
 	if trapStrategy == TrapStrategyDirectStageCave {
-		// Android 9-era libandroid_runtime builds can expose a setArgV0 symbol
-		// smaller than the full file-backed 368-byte stub. The direct-stage trap
-		// only needs the compact branch/mailbox body; the 4 KB dlopen stage lives
-		// in a separate executable code cave.
+		// Android builds can expose a setArgV0 symbol smaller than the full
+		// file-backed stub. The compact trap only branches to a separate
+		// executable code cave, so the patch stays within the real symbol.
 		trapPatchSize = DIRECT_CUSTOM_TRAP_SIZE
 		codeSymbol = directStageCaveSymbol
 		codePatchSize = DLOPEN_STAGE_SIZE
@@ -448,6 +458,15 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 stageDetectLoop:
 	for time.Now().Before(detectDeadline) {
 		for pid := range ChildrenOf(zygotePid) {
+			if targetPID > 0 && pid != targetPID {
+				continue
+			}
+			if processName != "" {
+				argv0, err := procCmdlineArgv0(pid)
+				if err != nil || (argv0 != processName && !strings.HasPrefix(argv0, processName+":")) {
+					continue
+				}
+			}
 			if prevChildren[pid] || !IsProcessAlive(pid) {
 				continue
 			}

@@ -18,6 +18,8 @@ import (
 // Options describes one xfinject run.
 type Options struct {
 	PackageName     string
+	TargetPID       int
+	ProcessName     string
 	LibPaths        []string
 	AppFiles        []AppFileSpec
 	Debug           bool
@@ -116,6 +118,9 @@ func Run(opts Options) (int, error) {
 	if opts.PackageName == "" {
 		return 0, fmt.Errorf("package name is required")
 	}
+	if err := validateProcessSelector(opts.TargetPID, opts.ProcessName); err != nil {
+		return 0, err
+	}
 	if len(opts.LibPaths) == 0 {
 		return 0, fmt.Errorf("at least one payload library is required")
 	}
@@ -129,7 +134,7 @@ func Run(opts Options) (int, error) {
 	}
 	SetVmaHideMode(opts.VmaHide)
 
-	logger.Info("xfinject start", "package", opts.PackageName, "payloads", len(opts.LibPaths))
+	logger.Info("xfinject start", "package", opts.PackageName, "payloads", len(opts.LibPaths), "target_pid", opts.TargetPID, "process_name", opts.ProcessName)
 	apiLevel := GetAndroidAPILevel()
 	logger.Debug("detected android api", "api", apiLevel)
 
@@ -189,7 +194,7 @@ func Run(opts Options) (int, error) {
 		stagedPaths = append(stagedPaths, stagedPath)
 	}
 
-	childPid, err := RunInjector(opts.PackageName, stagedPaths, zygotePid, mainActivity, apiLevel, !opts.WaitForLaunch, opts.WaitTimeout, opts.AutostartSymbol, opts.AutostartArg, StubStageAutoAnonFirst, TrapStrategyJniSetArgV0)
+	childPid, err := RunInjector(opts.PackageName, stagedPaths, zygotePid, mainActivity, apiLevel, !opts.WaitForLaunch, opts.WaitTimeout, opts.AutostartSymbol, opts.AutostartArg, StubStageAutoAnonFirst, TrapStrategyJniSetArgV0, opts.TargetPID, opts.ProcessName)
 	if err != nil && shouldRetryDirectStage(err) && !opts.WaitForLaunch {
 		logger.Warn("file/anonymous stage unavailable; retrying with direct executable code-cave stage", "package", opts.PackageName, "error", err)
 		if stopErr := ForceStopApp(opts.PackageName); stopErr != nil {
@@ -197,7 +202,7 @@ func Run(opts Options) (int, error) {
 		} else {
 			_ = WaitForAppGone(opts.PackageName, 2*time.Second)
 		}
-		childPid, err = RunInjector(opts.PackageName, stagedPaths, zygotePid, mainActivity, apiLevel, !opts.WaitForLaunch, opts.WaitTimeout, opts.AutostartSymbol, opts.AutostartArg, StubStageAutoAnonFirst, TrapStrategyDirectStageCave)
+		childPid, err = RunInjector(opts.PackageName, stagedPaths, zygotePid, mainActivity, apiLevel, !opts.WaitForLaunch, opts.WaitTimeout, opts.AutostartSymbol, opts.AutostartArg, StubStageAutoAnonFirst, TrapStrategyDirectStageCave, opts.TargetPID, opts.ProcessName)
 	}
 	if err != nil {
 		cleanupStaged()
@@ -225,6 +230,8 @@ func shouldRetryDirectStage(err error) bool {
 func RunCLI(args []string) int {
 	fs := flag.NewFlagSet("xfinjectd", flag.ContinueOnError)
 	pkgName := fs.String("pkg", "", "target package name (e.g. com.example.app)")
+	targetPID := fs.Int("pid", 0, "accept only this zygote child PID; the PID must be created after injection starts")
+	processName := fs.String("process-name", "", "accept only cmdline process name, exact or name:subprocess")
 	var libPaths stringSlice
 	var appFiles appFileSlice
 	fs.Var(&libPaths, "lib", "path to native library to inject (repeatable; injected in order); optional /path/src:dest_name keeps a stable staged file name")
@@ -265,8 +272,14 @@ func RunCLI(args []string) int {
 		fs.Usage()
 		return 2
 	}
+	if *targetPID < 0 {
+		fmt.Fprintln(os.Stderr, "-pid must be non-negative")
+		return 2
+	}
 	_, err := Run(Options{
 		PackageName:     *pkgName,
+		TargetPID:       *targetPID,
+		ProcessName:     *processName,
 		LibPaths:        []string(libPaths),
 		AppFiles:        []AppFileSpec(appFiles),
 		Debug:           *debug,

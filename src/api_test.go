@@ -5,6 +5,30 @@ import (
 	"testing"
 )
 
+func TestChooseTrapStrategy(t *testing.T) {
+	if got, _ := chooseTrapStrategy(TrapStrategyJniSetArgV0, 260); got != TrapStrategyDirectStageCave {
+		t.Fatalf("small symbol selected %v, want direct-stage", got)
+	}
+	if got, _ := chooseTrapStrategy(TrapStrategyJniSetArgV0, 368); got != TrapStrategyJniSetArgV0 {
+		t.Fatalf("full symbol selected %v, want jni-stage", got)
+	}
+	if got, _ := chooseTrapStrategy(TrapStrategyDirectStageCave, 160); got != TrapStrategyDirectStageCave {
+		t.Fatalf("explicit direct-stage changed to %v", got)
+	}
+}
+
+func TestValidateProcessSelector(t *testing.T) {
+	if err := validateProcessSelector(0, "com.example:remote"); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateProcessSelector(1234, "com.example:remote"); err == nil {
+		t.Fatal("expected mutually exclusive selector error")
+	}
+	if err := validateProcessSelector(-1, ""); err == nil {
+		t.Fatal("expected negative pid error")
+	}
+}
+
 func TestShouldRetryDirectStage(t *testing.T) {
 	tests := []struct {
 		name string
