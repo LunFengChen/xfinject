@@ -29,6 +29,11 @@ func TestValidateProcessSelector(t *testing.T) {
 	}
 }
 
+func TestAttachSelectorRequiresLivePID(t *testing.T) {
+	if _, err := runAttachInjector("com.example.app", 0, []string{"/tmp/lib.so"}, 35, 0, "", ""); err == nil {
+		t.Fatal("expected attach backend to reject pid 0")
+	}
+}
 func TestShouldRetryDirectStage(t *testing.T) {
 	tests := []struct {
 		name string

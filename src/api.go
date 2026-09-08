@@ -138,6 +138,10 @@ func Run(opts Options) (int, error) {
 	apiLevel := GetAndroidAPILevel()
 	logger.Debug("detected android api", "api", apiLevel)
 
+	if opts.TargetPID > 0 {
+		return runAttach(opts, apiLevel)
+	}
+
 	if opts.ForceStop && !opts.WaitForLaunch && AppProcessAlive(opts.PackageName) {
 		logger.Debug("force-stop", "package", opts.PackageName)
 		if err := ForceStopApp(opts.PackageName); err != nil {
@@ -194,15 +198,15 @@ func Run(opts Options) (int, error) {
 		stagedPaths = append(stagedPaths, stagedPath)
 	}
 
-	childPid, err := RunInjector(opts.PackageName, stagedPaths, zygotePid, mainActivity, apiLevel, !opts.WaitForLaunch, opts.WaitTimeout, opts.AutostartSymbol, opts.AutostartArg, StubStageAutoAnonFirst, TrapStrategyJniSetArgV0, opts.TargetPID, opts.ProcessName)
+	childPid, err := RunInjector(opts.PackageName, stagedPaths, zygotePid, mainActivity, apiLevel, !opts.WaitForLaunch, opts.WaitTimeout, opts.AutostartSymbol, opts.AutostartArg, StubStageAutoAnonFirst, TrapStrategyDirectStageCave, opts.TargetPID, opts.ProcessName)
 	if err != nil && shouldRetryDirectStage(err) && !opts.WaitForLaunch {
-		logger.Warn("file/anonymous stage unavailable; retrying with direct executable code-cave stage", "package", opts.PackageName, "error", err)
+		logger.Warn("direct stage unavailable; retrying with jni-setArgV0 stage", "package", opts.PackageName, "error", err)
 		if stopErr := ForceStopApp(opts.PackageName); stopErr != nil {
 			logger.Debug("force-stop before direct stage retry failed", "package", opts.PackageName, "error", stopErr)
 		} else {
 			_ = WaitForAppGone(opts.PackageName, 2*time.Second)
 		}
-		childPid, err = RunInjector(opts.PackageName, stagedPaths, zygotePid, mainActivity, apiLevel, !opts.WaitForLaunch, opts.WaitTimeout, opts.AutostartSymbol, opts.AutostartArg, StubStageAutoAnonFirst, TrapStrategyDirectStageCave, opts.TargetPID, opts.ProcessName)
+		childPid, err = RunInjector(opts.PackageName, stagedPaths, zygotePid, mainActivity, apiLevel, !opts.WaitForLaunch, opts.WaitTimeout, opts.AutostartSymbol, opts.AutostartArg, StubStageAutoAnonFirst, TrapStrategyJniSetArgV0, opts.TargetPID, opts.ProcessName)
 	}
 	if err != nil {
 		cleanupStaged()
@@ -215,6 +219,39 @@ func Run(opts Options) (int, error) {
 	return childPid, nil
 }
 
+func runAttach(opts Options, apiLevel int) (int, error) {
+	if !IsProcessAlive(opts.TargetPID) {
+		return 0, fmt.Errorf("target pid %d is not alive", opts.TargetPID)
+	}
+	stagedPaths := make([]string, 0, len(opts.LibPaths))
+	cleanup := func() {
+		for _, p := range stagedPaths {
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				logger.Debug("attached payload cleanup failed", "path", p, "error", err)
+			}
+		}
+	}
+	for i, spec := range opts.AppFiles {
+		if _, err := stageAppFileCopy(opts.PackageName, spec); err != nil {
+			cleanup()
+			return 0, fmt.Errorf("stage app file %d %q: %w", i, spec.Source, err)
+		}
+	}
+	for i, path := range opts.LibPaths {
+		staged, err := stagePayloadCopy(opts.PackageName, path)
+		if err != nil {
+			cleanup()
+			return 0, fmt.Errorf("stage payload %d %q: %w", i, path, err)
+		}
+		stagedPaths = append(stagedPaths, staged)
+	}
+	pid, err := runAttachInjector(opts.PackageName, opts.TargetPID, stagedPaths, apiLevel, opts.WaitTimeout, opts.AutostartSymbol, opts.AutostartArg)
+	if err != nil {
+		cleanup()
+		return pid, err
+	}
+	return pid, nil
+}
 func shouldRetryDirectStage(err error) bool {
 	if err == nil {
 		return false

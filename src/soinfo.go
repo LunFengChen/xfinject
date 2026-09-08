@@ -25,7 +25,7 @@ func GetSoinfoOffsets(apiLevel int) SoinfoOffsets {
 	case apiLevel >= 33:
 		return SoinfoOffsets{Next: 0x28, Realpath: 0x1A0}
 	case apiLevel >= 31:
-		return SoinfoOffsets{Next: 0x28, Realpath: 0x198}
+		return SoinfoOffsets{Next: 0x28, Realpath: 0x1B0}
 	case apiLevel >= 30:
 		return SoinfoOffsets{Next: 0x28, Realpath: 0x190}
 	case apiLevel >= 29:
@@ -407,6 +407,48 @@ func hidePayloadVmas(pid int, uid int, payloadPath string, res *SoinfoHideResult
 // list so dl_iterate_phdr no longer sees it. The returned SoinfoHideResult lets
 // the caller report honestly whether hiding fully succeeded; a returned error is
 // a hard failure of the unlink itself (the payload could not be located/patched).
+func pointerInReadableMap(pid int, ptr uint64, maps []MapRange) bool {
+	if ptr == 0 {
+		return true
+	}
+	for _, m := range maps {
+		if ptr >= m.Start && ptr < m.End && strings.Contains(m.Perms, "r") {
+			return true
+		}
+	}
+	return false
+}
+
+func readSoinfoNext(pid int, addr uint64, preferred int, maps []MapRange) (uint64, int, error) {
+	// API 32 linker normally uses +0x28. Some namespace/list nodes observed on
+	// Pixel 5 expose a stale non-mapped value there; only accept mapped pointers
+	// and probe adjacent aligned fields as a bounded fallback.
+	candidates := []int{preferred, 0x20, 0x30, 0x38, 0x18}
+	var lastErr error
+	seen := make(map[int]bool, len(candidates))
+	for _, off := range candidates {
+		if seen[off] {
+			continue
+		}
+		seen[off] = true
+		ptr, err := ReadPointer(pid, addr+uint64(off))
+		mapped := pointerInReadableMap(pid, ptr, maps)
+		logger.Debug("soinfo next candidate", "addr", addr, "offset", off, "ptr", ptr, "mapped", mapped, "read_error", err)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if mapped {
+			return ptr, off, nil
+		}
+		lastErr = fmt.Errorf("next pointer %#x at +%#x is not mapped", ptr, off)
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no readable next pointer")
+	}
+	return 0, 0, lastErr
+}
+
 func UnlinkSoinfo(pid int, uid int, payloadPath string, apiLevel int) (SoinfoHideResult, error) {
 	return UnlinkSoinfoByHandle(pid, uid, payloadPath, 0, apiLevel)
 }
@@ -431,10 +473,40 @@ func UnlinkSoinfoByHandle(pid int, uid int, payloadPath string, payloadHandle ui
 
 	var solistAddr uint64
 	var sonextAddr uint64
+	linkerPaths := make([]string, 0, 3)
+	if maps, mapErr := ParseMaps(pid); mapErr == nil {
+		for _, m := range maps {
+			path := strings.TrimSuffix(m.Path, " (deleted)")
+			if strings.HasSuffix(path, "/linker64") {
+				seen := false
+				for _, existing := range linkerPaths {
+					if existing == path {
+						seen = true
+						break
+					}
+				}
+				if !seen {
+					linkerPaths = append(linkerPaths, path)
+				}
+			}
+		}
+	}
 	for _, lpath := range []string{
-		"/system/bin/linker64",
 		"/apex/com.android.runtime/bin/linker64",
+		"/system/bin/linker64",
 	} {
+		seen := false
+		for _, existing := range linkerPaths {
+			if existing == lpath {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			linkerPaths = append(linkerPaths, lpath)
+		}
+	}
+	for _, lpath := range linkerPaths {
 		if solistAddr == 0 {
 			if off, name, err := FindSymbolOffsetPrefix(lpath, "__dl__ZL6solist"); err == nil {
 				solistAddr = linkerBase + off
@@ -466,6 +538,13 @@ func UnlinkSoinfoByHandle(pid int, uid int, payloadPath string, payloadHandle ui
 		return res, fmt.Errorf("solist head is null")
 	}
 
+	if sonextAddr != 0 {
+		if sonext, sonextErr := ReadPointer(pid, sonextAddr); sonextErr == nil {
+			logger.Debug("sonext value", "addr", sonextAddr, "value", sonext)
+		} else {
+			logger.Debug("sonext read failed", "addr", sonextAddr, "error", sonextErr)
+		}
+	}
 	logger.Debug("walking solist", "addr", headPtr)
 
 	type candidate struct {
@@ -488,7 +567,18 @@ func UnlinkSoinfoByHandle(pid int, uid int, payloadPath string, payloadHandle ui
 
 		paths, err := readSoinfoRealpathCandidates(pid, current, offsets)
 		if err != nil && len(paths) == 0 {
+			if maps, mapErr := ParseMaps(pid); mapErr == nil {
+				for _, m := range maps {
+					if current >= m.Start && current < m.End {
+						logger.Debug("soinfo address map", "addr", current, "start", m.Start, "end", m.End, "perms", m.Perms, "path", m.Path)
+						break
+					}
+				}
+			}
 			logger.Debug("soinfo path decode failed", "addr", current, "error", err)
+		}
+		if len(paths) > 0 {
+			logger.Debug("soinfo paths", "addr", current, "paths", strings.Join(paths, " | "))
 		}
 		pathMatch := false
 		matchPath := ""
@@ -525,13 +615,22 @@ func UnlinkSoinfoByHandle(pid int, uid int, payloadPath string, payloadHandle ui
 
 		prevSoinfo = current
 		prevAddr = current + uint64(offsets.Next)
-		current, err = ReadPointer(pid, prevAddr)
+		maps, mapErr := ParseMaps(pid)
+		if mapErr != nil {
+			return res, fmt.Errorf("parse maps while walking solist: %w", mapErr)
+		}
+		var nextOffset int
+		current, nextOffset, err = readSoinfoNext(pid, current, offsets.Next, maps)
 		if err != nil {
 			if pathCandidate != nil || len(handleCandidates) > 0 {
 				logger.Warn("soinfo walk stopped after candidate due to unreadable next pointer", "addr", prevAddr, "error", err)
 				break
 			}
 			return res, fmt.Errorf("read next pointer at %#x: %w", prevAddr, err)
+		}
+		if nextOffset != offsets.Next {
+			logger.Debug("soinfo next offset fallback", "addr", prevSoinfo, "preferred", offsets.Next, "used", nextOffset)
+			prevAddr = prevSoinfo + uint64(nextOffset)
 		}
 	}
 

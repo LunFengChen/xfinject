@@ -203,16 +203,30 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 	codeSymbol := jniSetArgV0Symbol
 	trapPatchSize := CUSTOM_TRAP_SIZE
 	codePatchSize := CUSTOM_TRAP_SIZE
-	if trapSize, sizeErr := FindSymbolSize(libAndroidPath, trapSymbol); sizeErr == nil {
-		selected, selectErr := chooseTrapStrategy(trapStrategy, trapSize)
+	trapSymbolSize, trapSymbolSizeErr := FindSymbolSize(libAndroidPath, trapSymbol)
+	logger.Debug("trap preflight: setArgV0 symbol",
+		"symbol", trapSymbol, "symbol_size", trapSymbolSize,
+		"required_full_stub", CUSTOM_TRAP_SIZE, "error", trapSymbolSizeErr)
+	selectedTrapStrategy := trapStrategy
+	if trapSymbolSizeErr == nil {
+		selected, selectErr := chooseTrapStrategy(trapStrategy, trapSymbolSize)
 		if selectErr != nil {
+			logger.Error("trap preflight: strategy selection failed",
+				"requested_strategy", trapStrategy.String(), "symbol", trapSymbol,
+				"symbol_size", trapSymbolSize, "error", selectErr)
 			return 0, selectErr
 		}
+		selectedTrapStrategy = selected
 		if selected != trapStrategy {
 			logger.Info("setArgV0 symbol too small; selecting compact direct-stage trap before patch",
-				"symbol_size", trapSize, "full_stub_size", CUSTOM_TRAP_SIZE)
+				"symbol_size", trapSymbolSize, "full_stub_size", CUSTOM_TRAP_SIZE,
+				"compact_trap_size", DIRECT_CUSTOM_TRAP_SIZE,
+				"requested_strategy", trapStrategy.String(), "selected_strategy", selected.String())
 		}
 		trapStrategy = selected
+	} else {
+		logger.Debug("trap preflight: setArgV0 symbol size unavailable; retaining requested strategy",
+			"symbol", trapSymbol, "requested_strategy", trapStrategy.String(), "error", trapSymbolSizeErr)
 	}
 	if trapStrategy == TrapStrategyDirectStageCave {
 		// Android builds can expose a setArgV0 symbol smaller than the full
@@ -223,40 +237,86 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 		codePatchSize = DLOPEN_STAGE_SIZE
 	}
 
+	codeSymbolSize, codeSymbolSizeErr := FindSymbolSize(libAndroidPath, codeSymbol)
+	logger.Debug("trap preflight: selected patch plan",
+		"requested_strategy", selectedTrapStrategy.String(), "selected_strategy", trapStrategy.String(),
+		"trap_symbol", trapSymbol, "trap_symbol_size", trapSymbolSize,
+		"trap_symbol_size_error", trapSymbolSizeErr, "trap_patch_size", trapPatchSize,
+		"code_symbol", codeSymbol, "code_symbol_size", codeSymbolSize,
+		"code_symbol_size_error", codeSymbolSizeErr, "code_patch_size", codePatchSize)
+
 	trapAddr, err := FindSymbolAddress(zygotePid, libAndroidPath, "libandroid_runtime.so", trapSymbol)
 	if err != nil {
+		logger.Error("trap preflight: resolve trap runtime address failed",
+			"pid", zygotePid, "symbol", trapSymbol, "symbol_size", trapSymbolSize,
+			"trap_patch_size", trapPatchSize, "error", err)
 		return 0, fmt.Errorf("resolve trap symbol %s: %w", trapSymbol, err)
 	}
 	codeAddr, err := FindSymbolAddress(zygotePid, libAndroidPath, "libandroid_runtime.so", codeSymbol)
 	if err != nil {
+		logger.Error("trap preflight: resolve stage code runtime address failed",
+			"pid", zygotePid, "symbol", codeSymbol, "symbol_size", codeSymbolSize,
+			"code_patch_size", codePatchSize, "strategy", trapStrategy.String(), "error", err)
 		return 0, fmt.Errorf("resolve stub code symbol %s: %w", codeSymbol, err)
 	}
-	logger.Debug("resolved symbol", "symbol", trapSymbol, "addr", trapAddr, "path", libAndroidPath, "code_symbol", codeSymbol, "code_addr", codeAddr)
+	logger.Debug("resolved trap symbols",
+		"pid", zygotePid, "trap_symbol", trapSymbol, "trap_addr", trapAddr,
+		"trap_symbol_size", trapSymbolSize, "trap_patch_size", trapPatchSize,
+		"code_symbol", codeSymbol, "code_addr", codeAddr,
+		"code_symbol_size", codeSymbolSize, "code_patch_size", codePatchSize,
+		"strategy", trapStrategy.String(), "path", libAndroidPath)
 
 	libAndroidBytes, err := os.ReadFile(libAndroidPath)
 	if err != nil {
+		logger.Error("trap preflight: read libandroid_runtime failed", "path", libAndroidPath, "error", err)
 		return 0, fmt.Errorf("read %s: %w", libAndroidPath, err)
 	}
+	logger.Debug("trap preflight: libandroid_runtime loaded", "path", libAndroidPath, "elf_size", len(libAndroidBytes),
+		"trap_symbol", trapSymbol, "trap_patch_size", trapPatchSize,
+		"code_symbol", codeSymbol, "code_patch_size", codePatchSize)
 
 	trapOff, err := FindSymbolOffset(libAndroidPath, trapSymbol)
 	if err != nil {
 		return 0, fmt.Errorf("resolve trap symbol offset: %w", err)
 	}
-	if trapSize, err := FindSymbolSize(libAndroidPath, trapSymbol); err == nil && trapSize > 0 && trapSize < uint64(trapPatchSize) {
-		return 0, fmt.Errorf("trap patch size %d exceeds symbol %s size %d in %s", trapPatchSize, trapSymbol, trapSize, libAndroidPath)
+	trapSymbolSizeCheck, trapSymbolSizeCheckErr := FindSymbolSize(libAndroidPath, trapSymbol)
+	logger.Debug("trap preflight: trap file symbol", "symbol", trapSymbol, "offset", trapOff,
+		"symbol_size", trapSymbolSizeCheck, "patch_size", trapPatchSize, "error", trapSymbolSizeCheckErr)
+	if trapSymbolSizeCheckErr == nil && trapSymbolSizeCheck > 0 && trapSymbolSizeCheck < uint64(trapPatchSize) {
+		logger.Error("trap preflight: trap patch exceeds symbol", "symbol", trapSymbol,
+			"symbol_size", trapSymbolSizeCheck, "trap_patch_size", trapPatchSize,
+			"required_full_stub", CUSTOM_TRAP_SIZE, "required_compact_stub", DIRECT_CUSTOM_TRAP_SIZE,
+			"strategy", trapStrategy.String())
+		return 0, fmt.Errorf("trap patch size %d exceeds symbol %s size %d in %s", trapPatchSize, trapSymbol, trapSymbolSizeCheck, libAndroidPath)
 	}
 	codeOff, err := FindSymbolOffset(libAndroidPath, codeSymbol)
 	if err != nil {
 		return 0, fmt.Errorf("resolve code symbol offset: %w", err)
 	}
-	if codeSize, err := FindSymbolSize(libAndroidPath, codeSymbol); err == nil && codeSize > 0 && codeSize < uint64(codePatchSize) {
-		return 0, fmt.Errorf("code patch size %d exceeds code symbol %s size %d in %s", codePatchSize, codeSymbol, codeSize, libAndroidPath)
+	codeSymbolSizeCheck, codeSymbolSizeCheckErr := FindSymbolSize(libAndroidPath, codeSymbol)
+	logger.Debug("trap preflight: stage code symbol", "symbol", codeSymbol, "offset", codeOff,
+		"symbol_size", codeSymbolSizeCheck, "patch_size", codePatchSize, "error", codeSymbolSizeCheckErr)
+	if codeSymbolSizeCheckErr == nil && codeSymbolSizeCheck > 0 && codeSymbolSizeCheck < uint64(codePatchSize) {
+		logger.Error("trap preflight: stage code patch exceeds code symbol", "symbol", codeSymbol,
+			"symbol_size", codeSymbolSizeCheck, "code_patch_size", codePatchSize,
+			"required_stage_size", DLOPEN_STAGE_SIZE, "strategy", trapStrategy.String())
+		return 0, fmt.Errorf("code patch size %d exceeds code symbol %s size %d in %s", codePatchSize, codeSymbol, codeSymbolSizeCheck, libAndroidPath)
 	}
+	logger.Debug("trap preflight: file ranges",
+		"trap_symbol", trapSymbol, "trap_offset", trapOff, "trap_symbol_size", trapSymbolSizeCheck,
+		"trap_patch_size", trapPatchSize, "trap_range_end", trapOff+uint64(trapPatchSize),
+		"code_symbol", codeSymbol, "code_offset", codeOff, "code_symbol_size", codeSymbolSizeCheck,
+		"code_patch_size", codePatchSize, "code_range_end", codeOff+uint64(codePatchSize),
+		"elf_size", len(libAndroidBytes))
 	if int(trapOff)+trapPatchSize > len(libAndroidBytes) {
+		logger.Error("trap preflight: trap file range exceeds ELF", "offset", trapOff, "patch_size", trapPatchSize,
+			"elf_size", len(libAndroidBytes), "range_end", trapOff+uint64(trapPatchSize))
 		return 0, fmt.Errorf("trap offset %d+%d exceeds %s size %d",
 			trapOff, trapPatchSize, libAndroidPath, len(libAndroidBytes))
 	}
 	if int(codeOff)+codePatchSize > len(libAndroidBytes) {
+		logger.Error("trap preflight: stage code file range exceeds ELF", "offset", codeOff, "patch_size", codePatchSize,
+			"elf_size", len(libAndroidBytes), "range_end", codeOff+uint64(codePatchSize))
 		return 0, fmt.Errorf("code offset %d+%d exceeds %s size %d",
 			codeOff, codePatchSize, libAndroidPath, len(libAndroidBytes))
 	}
@@ -265,12 +325,20 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 
 	trapOrigBackup, err := ReadMem(zygotePid, trapAddr, trapPatchSize)
 	if err != nil || len(trapOrigBackup) != trapPatchSize {
+		logger.Error("trap preflight: read original trap bytes failed", "pid", zygotePid, "addr", trapAddr,
+			"size", trapPatchSize, "got", len(trapOrigBackup), "error", err)
 		return 0, fmt.Errorf("read trap bytes: len=%d err=%w", len(trapOrigBackup), err)
 	}
 	codeOrigBackup, err := ReadMem(zygotePid, codeAddr, codePatchSize)
 	if err != nil || len(codeOrigBackup) != codePatchSize {
+		logger.Error("trap preflight: read original stage code bytes failed", "pid", zygotePid, "addr", codeAddr,
+			"size", codePatchSize, "got", len(codeOrigBackup), "error", err)
 		return 0, fmt.Errorf("read code cave bytes: len=%d err=%w", len(codeOrigBackup), err)
 	}
+	logger.Debug("trap preflight: original bytes captured", "trap_addr", trapAddr, "trap_size", len(trapOrigBackup),
+		"code_addr", codeAddr, "code_size", len(codeOrigBackup),
+		"trap_matches_disk", bytes.Equal(trapOrigBackup, trapDiskBytes),
+		"code_matches_disk", bytes.Equal(codeOrigBackup, codeDiskBytes))
 	if !bytes.Equal(trapOrigBackup, trapDiskBytes) {
 		logger.Warn("zygote trap differs from on-disk; self-healing before injection",
 			"addr", trapAddr, "size", trapPatchSize, "symbol", trapSymbol)
@@ -461,12 +529,6 @@ stageDetectLoop:
 		for pid := range ChildrenOf(zygotePid) {
 			if targetPID > 0 && pid != targetPID {
 				continue
-			}
-			if processName != "" {
-				argv0, err := procCmdlineArgv0(pid)
-				if err != nil || (argv0 != processName && !strings.HasPrefix(argv0, processName+":")) {
-					continue
-				}
 			}
 			if prevChildren[pid] || !IsProcessAlive(pid) {
 				continue
@@ -778,6 +840,9 @@ stageDetectLoop:
 	// the walk. Tearing everything down only once loading is finished keeps the
 	// chain intact for every payload and matches the original post-stage timing.
 	payloadHandles := make([]uint64, len(libPaths))
+	precleaned := make([]bool, len(libPaths))
+	soinfoUnlinked := 0
+	vmaRangesTotal, vmaHiddenTotal := 0, 0
 	for i, libPath := range libPaths {
 		var handle uint64
 		gotLoaded := false
@@ -804,6 +869,25 @@ stageDetectLoop:
 			logger.Info("dlopen complete", "index", i, "payload", libPath, "handle", handle)
 		}
 		payloadHandles[i] = handle
+
+		// Keep the child suspended in the stage gate while removing the freshly
+		// loaded payload from linker visibility. Releasing the final gate first
+		// lets the app resume with a visible foreign VMA/soinfo for one scheduler
+		// turn, which is enough for its startup integrity check to kill the process.
+		if i == len(libPaths)-1 && handle != 0 {
+			hr, cleanupErr := UnlinkSoinfoByHandle(childPid, targetUID, libPath, handle, apiLevel)
+			if cleanupErr != nil {
+				logger.Warn("pre-release payload cleanup failed (non-fatal)", "index", i, "payload", libPath, "error", cleanupErr)
+			} else {
+				precleaned[i] = true
+				if hr.Unlinked {
+					soinfoUnlinked++
+				}
+				vmaRangesTotal += hr.VmaRanges
+				vmaHiddenTotal += hr.VmaHidden
+				logger.Info("pre-release payload cleanup", "index", i, "payload", libPath, "soinfo_unlinked", hr.Unlinked, "vmas_hidden", fmt.Sprintf("%d/%d", hr.VmaHidden, hr.VmaRanges))
+			}
+		}
 
 		// Ack payload i: gate=i+3 releases the stage to the next payload (or, for
 		// the last one, to its final madvise + status=3 + RET).
@@ -846,9 +930,11 @@ stageDetectLoop:
 	// reachable regardless of unlink order. Matches by the staged path and by
 	// the dlopen-returned handle stored in bionic's soinfo, so private realpath
 	// layout drift does not make unlinking brittle.
-	soinfoUnlinked := 0
-	vmaRangesTotal, vmaHiddenTotal := 0, 0
 	for i, libPath := range libPaths {
+		if precleaned[i] {
+			logger.Debug("post-stage payload cleanup skipped: already cleaned before gate release", "index", i, "payload", libPath)
+			continue
+		}
 		if trapStrategy == TrapStrategyDirectStageCave {
 			logger.Debug("direct stage keeps payload soinfo linked; hiding payload vmas only", "index", i, "payload", libPath)
 			hr := SoinfoHideResult{VmaActive: vmaHideActive}
