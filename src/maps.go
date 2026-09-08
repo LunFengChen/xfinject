@@ -50,6 +50,27 @@ func ParseMaps(pid int) ([]MapRange, error) {
 	return ranges, scanner.Err()
 }
 
+// FindMapRangeContaining returns the VMA containing addr. The returned range is
+// a copy and is safe for callers to retain while they calculate patch capacity.
+func FindMapRangeContaining(ranges []MapRange, addr uint64) (MapRange, bool) {
+	for _, r := range ranges {
+		if addr >= r.Start && addr < r.End {
+			return r, true
+		}
+	}
+	return MapRange{}, false
+}
+
+// MapCapacityFrom returns the contiguous bytes available from addr to the end
+// of its VMA. This is a mapping-boundary diagnostic, not a safety guarantee for
+// overwriting code: callers must still respect ELF symbol/function boundaries.
+func MapCapacityFrom(r MapRange, addr uint64) uint64 {
+	if addr < r.Start || addr >= r.End {
+		return 0
+	}
+	return r.End - addr
+}
+
 // GetModuleBase returns the ELF load base of the named module (substring match).
 //
 // Android can expose non-load aliases before the real executable/private mapping

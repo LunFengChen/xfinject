@@ -266,6 +266,33 @@ func RunInjector(pkgName string, libPaths []string, zygotePid int, mainActivity 
 		"code_symbol_size", codeSymbolSize, "code_patch_size", codePatchSize,
 		"strategy", trapStrategy.String(), "path", libAndroidPath)
 
+	// Probe the actual runtime VMAs before any write. ELF st_size describes the
+	// function boundary; maps capacity describes only the contiguous mapped bytes
+	// available to the address. Logging both makes Android-version failures clear.
+	zygoteRanges, mapsErr := ParseMaps(zygotePid)
+	if mapsErr != nil {
+		logger.Error("trap preflight: parse zygote maps failed", "pid", zygotePid, "error", mapsErr)
+	} else {
+		logRuntimeCapacity := func(kind, symbol string, addr uint64, symbolSize uint64, required int) {
+			r, ok := FindMapRangeContaining(zygoteRanges, addr)
+			if !ok {
+				logger.Error("trap preflight: runtime address is not mapped", "kind", kind,
+					"symbol", symbol, "addr", addr, "symbol_size", symbolSize,
+					"required_size", required, "strategy", trapStrategy.String())
+				return
+			}
+			capacity := MapCapacityFrom(r, addr)
+			logger.Debug("trap preflight: runtime VMA capacity", "kind", kind, "symbol", symbol,
+				"addr", addr, "symbol_size", symbolSize, "required_size", required,
+				"map_start", r.Start, "map_end", r.End, "map_capacity", capacity,
+				"map_fits", capacity >= uint64(required), "perms", r.Perms, "path", r.Path,
+				"map_offset", r.Offset, "addr_file_offset", r.Offset+(addr-r.Start),
+				"strategy", trapStrategy.String())
+		}
+		logRuntimeCapacity("trap", trapSymbol, trapAddr, trapSymbolSize, trapPatchSize)
+		logRuntimeCapacity("stage-code", codeSymbol, codeAddr, codeSymbolSize, codePatchSize)
+	}
+
 	libAndroidBytes, err := os.ReadFile(libAndroidPath)
 	if err != nil {
 		logger.Error("trap preflight: read libandroid_runtime failed", "path", libAndroidPath, "error", err)
