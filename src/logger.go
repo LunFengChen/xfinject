@@ -2,9 +2,12 @@ package xfinject
 
 import (
 	"fmt"
+	"io"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/log"
@@ -12,6 +15,54 @@ import (
 )
 
 var logger *log.Logger
+
+var ansiSGR = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+type plainLogWriter struct {
+	w io.Writer
+}
+
+func (w plainLogWriter) Write(p []byte) (int, error) {
+	clean := ansiSGR.ReplaceAllString(string(p), "")
+	stamp := time.Now().Format("2006-01-02 15:04:05.000")
+	var out strings.Builder
+	for len(clean) > 0 {
+		line := clean
+		if i := strings.IndexByte(clean, '\n'); i >= 0 {
+			line, clean = clean[:i+1], clean[i+1:]
+		} else {
+			clean = ""
+		}
+		if strings.TrimSpace(line) == "" {
+			out.WriteString(line)
+		} else {
+			out.WriteString(stamp)
+			out.WriteByte(' ')
+			out.WriteString(line)
+		}
+	}
+	_, err := io.WriteString(w.w, out.String())
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// SetLogFile appends logger output to path while retaining terminal output. The
+// file receives plain text without terminal color escape sequences. The caller
+// owns the returned closer and should close it after the run completes.
+func SetLogFile(path string) (io.Closer, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, fmt.Errorf("log file path is empty")
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0644)
+	if err != nil {
+		return nil, err
+	}
+	logger.SetOutput(io.MultiWriter(os.Stdout, plainLogWriter{w: f}))
+	logger.Info("file logging enabled", "path", path)
+	return f, nil
+}
 
 // Catppuccin Mocha palette
 const (

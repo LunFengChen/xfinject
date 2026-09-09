@@ -274,6 +274,7 @@ func RunCLI(args []string) int {
 	fs.Var(&libPaths, "lib", "path to native library to inject (repeatable; injected in order); optional /path/src:dest_name keeps a stable staged file name")
 	fs.Var(&appFiles, "app-file", "copy device-side file into target files/ before launch; format /path/src[:dest_name] (repeatable)")
 	debug := fs.Bool("debug", false, "enable debug logging")
+	logFile := fs.String("log-file", "", "append plain-text logs to this file while retaining terminal output")
 	logcat := fs.Bool("logcat", false, "stream logcat for the injected child after dlopen")
 	var logTags stringSlice
 	fs.Var(&logTags, "logtag", "stream logcat filtered to this tag (raw format; repeatable); implies -logcat")
@@ -285,6 +286,14 @@ func RunCLI(args []string) int {
 
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if *logFile != "" {
+		closer, err := SetLogFile(*logFile)
+		if err != nil {
+			logger.Error("open log file failed", "path", *logFile, "error", err)
+			return 1
+		}
+		defer closer.Close()
 	}
 	if *requestPath != "" {
 		data, err := os.ReadFile(*requestPath)
