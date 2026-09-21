@@ -8,6 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/LunFengChen/xfinject/internal/android"
+	"github.com/LunFengChen/xfinject/internal/logx"
 )
 
 const (
@@ -22,7 +25,6 @@ const (
 // only when the allowlist explicitly permits debug prefixes.
 type Request struct {
 	PackageName     string      `json:"package"`
-	TargetPID       int         `json:"pid,omitempty"`
 	ProcessName     string      `json:"process_name,omitempty"`
 	PayloadID       string      `json:"payload_id,omitempty"`
 	PayloadIDs      []string    `json:"payload_ids,omitempty"`
@@ -40,13 +42,36 @@ type Request struct {
 	Hide            HideRequest `json:"hide,omitempty"`
 }
 
-// HideRequest reserves the service contract for kernel-side maps hiding.
-// The backend is xfqtrace-hide KPM.
+// HideRequest is the service contract for kernel-side maps hiding via
+// xfqtrace-hide KPM. Mode maps onto the same vma_hide switch as the CLI:
+// "none"/"never", "kpm"/"always", or "auto".
 type HideRequest struct {
 	Enabled     bool   `json:"enabled,omitempty"`
-	Mode        string `json:"mode,omitempty"` // "none" | "kpm"
+	Mode        string `json:"mode,omitempty"` // "none" | "never" | "kpm" | "always" | "auto"
 	ProcPath    string `json:"proc_path,omitempty"`
 	ClearBefore bool   `json:"clear_before,omitempty"`
+}
+
+func resolveHideVmaMode(hide HideRequest, vmaHide string) (string, error) {
+	if strings.TrimSpace(vmaHide) != "" {
+		return vmaHide, nil
+	}
+	mode := strings.ToLower(strings.TrimSpace(hide.Mode))
+	switch mode {
+	case "":
+		if hide.Enabled {
+			return "always", nil
+		}
+		return "auto", nil
+	case "kpm", "always":
+		return "always", nil
+	case "none", "never":
+		return "never", nil
+	case "auto":
+		return "auto", nil
+	default:
+		return "", fmt.Errorf("unsupported hide mode %q", hide.Mode)
+	}
 }
 
 // Result is returned by request-mode callers and is intentionally JSON-friendly
@@ -140,23 +165,25 @@ func RunRequest(req Request, allow *Allowlist) (*Result, error) {
 		return nil, err
 	}
 
+	vmaHide, err := resolveHideVmaMode(req.Hide, req.VmaHide)
+	if err != nil {
+		return nil, err
+	}
 	kpmStatus := "disabled"
-	if req.Hide.Enabled {
+	if req.Hide.Enabled || req.Hide.Mode != "" {
 		kpmStatus = "requested"
-		if req.Hide.Mode == "" || req.Hide.Mode == "kpm" {
-			if req.Hide.ClearBefore {
-				client := ProcKPMClient{Path: req.Hide.ProcPath}
-				if err := client.ClearUID(GetAppUID(req.PackageName)); err != nil {
-					logger.Warn("kpm clear before injection failed", "package", req.PackageName, "error", err)
-					kpmStatus = "clear-failed"
-				} else {
-					kpmStatus = "precleared"
-				}
-			}
-			logger.Warn("kpm hide requested; range registration is reserved for future backend result")
-		} else if req.Hide.Mode != "none" {
-			return nil, fmt.Errorf("unsupported hide mode %q", req.Hide.Mode)
+	}
+	if req.Hide.ClearBefore && vmaHide != "never" {
+		client := ProcKPMClient{Path: req.Hide.ProcPath}
+		if err := client.ClearUID(android.GetAppUID(req.PackageName)); err != nil {
+			logx.L.Warn("kpm clear before injection failed", "package", req.PackageName, "error", err)
+			kpmStatus = "clear-failed"
+		} else {
+			kpmStatus = "precleared"
 		}
+	}
+	if vmaHide == "never" {
+		kpmStatus = "disabled"
 	}
 
 	forceStop := true
@@ -165,13 +192,12 @@ func RunRequest(req Request, allow *Allowlist) (*Result, error) {
 	}
 	childPid, err := Run(Options{
 		PackageName:     req.PackageName,
-		TargetPID:       req.TargetPID,
 		ProcessName:     req.ProcessName,
 		LibPaths:        payloads,
 		Debug:           req.Debug,
 		Logcat:          req.Logcat,
 		LogTags:         req.LogTags,
-		VmaHide:         req.VmaHide,
+		VmaHide:         vmaHide,
 		ForceStop:       forceStop,
 		WaitForLaunch:   req.WaitForLaunch,
 		AutostartSymbol: req.AutostartSymbol,

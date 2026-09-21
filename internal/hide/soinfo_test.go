@@ -1,4 +1,4 @@
-package xfinject
+package hide
 
 import (
 	"encoding/binary"

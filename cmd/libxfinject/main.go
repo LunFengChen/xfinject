@@ -8,7 +8,7 @@ import "C"
 import (
 	"unsafe"
 
-	"github.com/LunFengChen/xfinject/src"
+	"github.com/LunFengChen/xfinject"
 )
 
 //export xf_inject_by_package

@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/LunFengChen/xfinject/src"
+	"github.com/LunFengChen/xfinject"
 )
 
 func main() {

@@ -1,4 +1,4 @@
-// Stage dlopen loader (multi-payload). Runs from a file-backed RX mapping;
+// Stage dlopen loader (multi-payload). Runs from the startVm cave;
 // x16 points at the separate RW mailbox allocated by the stub. Per-payload gated protocol:
 //   1) announce pid + status=1 in the mailbox, spin until the injector
 //      releases gate>=1 (it has restored our setArgV0 page in the child by
@@ -38,7 +38,7 @@ _start:
     str  x28, [sp, #120]
     str  x29, [sp, #128]
 
-    mov  x20, x16           // mailbox base passed by custom_stub
+    mov  x20, x16           // mailbox base passed by the cave stub
     movz x9, #0x4354        // "XFINJECT" magic, little-endian
     movk x9, #0x4a45, lsl #16
     movk x9, #0x494e, lsl #32

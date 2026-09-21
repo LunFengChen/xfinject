@@ -1,4 +1,4 @@
-set_project("gozinject")
+set_project("xfinject")
 set_version("1.0.0")
 
 add_rules("mode.debug", "mode.release")
@@ -15,7 +15,7 @@ end
 ---------------------------------------------------------------------------
 -- Hand-written AArch64 shellcode
 --
--- Each .s is assembled to a flat .bin that src/shellcode_builder.go //go:embed-s.
+-- Each .s is assembled to a flat .bin that internal/shellcode/builder.go //go:embed-s.
 -- The .bin blobs are checked in; the `injector` build reassembles each .s and
 -- fails if it no longer matches the committed .bin (so an edited source can never
 -- silently ship a stale stub/stage), and `xmake stubgen` regenerates them after
@@ -23,9 +23,8 @@ end
 ---------------------------------------------------------------------------
 
 local shellcode_stubs = {
-	{ src = "custom_stub.s", bin = "src/custom_stub.bin" },
-	{ src = "custom_stub_direct.s", bin = "src/custom_stub_direct.bin" },
-	{ src = "stage_dlopen.s", bin = "src/stage_dlopen.bin" },
+	{ src = "asm/cave_stub.s", bin = "internal/shellcode/cave_stub.bin" },
+	{ src = "asm/stage_dlopen.s", bin = "internal/shellcode/stage_dlopen.bin" },
 }
 
 -- Returns (as_path, objcopy_path), or (nil, nil) when no AArch64 assembler is
@@ -71,18 +70,18 @@ on_build(function(target)
 			if got ~= want then
 				raise("shellcode drift: reassembling " .. st.src .. " no longer matches committed " .. st.bin
 					.. ".\nYou edited the source without regenerating the embedded binary (and likely the offset\n"
-					.. "constants in src/shellcode_builder.go). Run `xmake stubgen`, re-derive the constants from\n"
+					.. "constants in internal/shellcode/builder.go). Run `xmake stubgen`, re-derive the constants from\n"
 					.. "the new labels, then rebuild. (If only your assembler VERSION differs, `xmake stubgen`\n"
 					.. "refreshes the committed .bin to match.)")
 			end
 		end
-		print("shellcode drift guard: ok (custom_stub/custom_stub_direct/stage_dlopen .bin match .s)")
+		print("shellcode drift guard: ok (cave_stub/stage_dlopen .bin match .s)")
 	else
 		print("shellcode drift guard: skipped (no aarch64-linux-gnu-as/objcopy; install binutils-aarch64-linux-gnu to enable)")
 	end
 
-	print("Building gozinject for android/arm64 ...")
-	os.vrunv("go", { "build", "-trimpath", "-ldflags=-s -w", "-o", output, "./src" }, {
+	print("Building xfinjectd for android/arm64 ...")
+	os.vrunv("go", { "build", "-trimpath", "-ldflags=-s -w", "-o", output, "./cmd/xfinjectd" }, {
 		envs = {
 			GOOS = "android",
 			GOARCH = "arm64",
@@ -110,7 +109,7 @@ set_menu({
 		{ nil, "lib", "kv", nil, "Path(s) to library to inject (local); comma-separated, injected in order" },
 		{ nil, "logcat", "k", nil, "Stream child logcat after injection" },
 		{ nil, "logtag", "kv", nil, "Stream child logcat filtered to TAG (raw format); implies --logcat" },
-		{ nil, "vma-hide", "kv", nil, "/proc/vma_hide use: auto (default) | always | never" },
+		{ nil, "vma-hide", "kv", nil, "xfqtrace-hide KPM maps hide: auto (default) | always | never" },
 		{ nil, "autostart-symbol", "kv", nil, "Optional payload symbol to call after dlopen" },
 		{ nil, "autostart-arg", "kv", nil, "Optional string argument for --autostart-symbol" },
 		{ nil, "debug", "k", nil, "Enable debug logging" },
@@ -215,9 +214,9 @@ task_end()
 
 -- Regenerate the embedded shellcode binaries after editing a .s source. The
 -- `injector` build's drift guard fails until the committed .bin matches the .s,
--- so run this whenever you touch custom_stub.s / stage_dlopen.s.
+-- so run this whenever you touch asm/cave_stub.s / asm/stage_dlopen.s.
 task("stubgen")
-set_menu({ description = "Reassemble custom_stub.s / stage_dlopen.s into src/*.bin (run after editing a .s)" })
+set_menu({ description = "Reassemble asm/*.s into internal/shellcode/*.bin (run after editing a .s)" })
 on_run(function()
 	local find_program = import("lib.detect.find_program")
 	local as, objcopy = find_aarch64_asm(find_program)
@@ -234,6 +233,6 @@ on_run(function()
 		os.tryrm(tmpbin)
 		print("regenerated " .. st.bin .. " from " .. st.src)
 	end
-	print("stubgen done. If any label moved, re-derive the offset constants in src/shellcode_builder.go.")
+	print("stubgen done. If any label moved, re-derive the offset constants in internal/shellcode/builder.go.")
 end)
 task_end()

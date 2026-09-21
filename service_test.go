@@ -44,6 +44,32 @@ func TestDirectPayloadDebugPrefix(t *testing.T) {
 	}
 }
 
+func TestResolveHideVmaMode(t *testing.T) {
+	got, err := resolveHideVmaMode(HideRequest{}, "")
+	if err != nil || got != "auto" {
+		t.Fatalf("default hide: got %q err=%v", got, err)
+	}
+	got, err = resolveHideVmaMode(HideRequest{Enabled: true}, "")
+	if err != nil || got != "always" {
+		t.Fatalf("enabled hide: got %q err=%v", got, err)
+	}
+	got, err = resolveHideVmaMode(HideRequest{Enabled: true, Mode: "kpm"}, "")
+	if err != nil || got != "always" {
+		t.Fatalf("kpm hide: got %q err=%v", got, err)
+	}
+	got, err = resolveHideVmaMode(HideRequest{Enabled: true, Mode: "none"}, "")
+	if err != nil || got != "never" {
+		t.Fatalf("none hide: got %q err=%v", got, err)
+	}
+	got, err = resolveHideVmaMode(HideRequest{Enabled: true, Mode: "kpm"}, "never")
+	if err != nil || got != "never" {
+		t.Fatalf("explicit vma_hide wins: got %q err=%v", got, err)
+	}
+	if _, err := resolveHideVmaMode(HideRequest{Mode: "binder"}, ""); err == nil {
+		t.Fatal("expected unsupported hide mode")
+	}
+}
+
 func TestValidatePackageName(t *testing.T) {
 	for _, pkg := range []string{"com.example.app", "a.b_1.C"} {
 		if err := validatePackageName(pkg); err != nil {

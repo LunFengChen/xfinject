@@ -1,4 +1,4 @@
-package xfinject
+package kpm
 
 import (
 	"fmt"
@@ -9,18 +9,22 @@ import (
 )
 
 const (
-	kpSupercallNR            = 45
-	kpMajor                  = 0
-	kpMinor                  = 13
-	kpPatch                  = 2
-	kpMagicTag               = 0x1158
-	kpCmdHello               = 0x1000
-	kpCmdKpmControl          = 0x1022
-	kpCmdKpmList             = 0x1031
-	kpHelloMagic             = 0x11581158
-	kpXfqtraceHideModuleName = "xfqtrace-hide"
-	kpDefaultModuleName      = kpXfqtraceHideModuleName
-	kpDefaultSuperkey        = "xiaofeng777"
+	kpSupercallNR          = 45
+	kpMajor                = 0
+	kpMinor                = 13
+	kpPatch                = 2
+	kpMagicTag             = 0x1158
+	kpCmdHello             = 0x1000
+	kpCmdKpmLoad           = 0x1020
+	kpCmdKpmUnload         = 0x1021
+	kpCmdKpmControl        = 0x1022
+	kpCmdKpmNums           = 0x1030
+	kpCmdKpmList           = 0x1031
+	kpCmdKpmInfo           = 0x1032
+	kpHelloMagic           = 0x11581158
+	XfqtraceHideModuleName = "xfqtrace-hide"
+	kpDefaultModuleName    = XfqtraceHideModuleName
+	kpDefaultSuperkey      = "xiaofeng777"
 )
 
 func kpSuperkey() string {
@@ -60,6 +64,39 @@ func kpReady() bool {
 	return errno == 0 && r1 == kpHelloMagic
 }
 
+func Superkey() string { return kpSuperkey() }
+
+func Hello() (uintptr, syscall.Errno) {
+	return kpSupercallRaw(kpSuperkey(), kpCmdHello, 0, 0, 0)
+}
+
+func Load(path, args string) (uintptr, syscall.Errno) {
+	return kpSupercallRaw(kpSuperkey(), kpCmdKpmLoad,
+		uintptr(unsafe.Pointer(kpBytePtr(path))),
+		uintptr(unsafe.Pointer(kpBytePtr(args))), 0)
+}
+
+func Unload(name string) (uintptr, syscall.Errno) {
+	return kpSupercallRaw(kpSuperkey(), kpCmdKpmUnload,
+		uintptr(unsafe.Pointer(kpBytePtr(name))), 0, 0)
+}
+
+func Nums() (uintptr, syscall.Errno) {
+	return kpSupercallRaw(kpSuperkey(), kpCmdKpmNums, 0, 0, 0)
+}
+
+func Info(name string) (string, uintptr, syscall.Errno) {
+	buf := make([]byte, 4096)
+	r1, errno := kpSupercallRaw(kpSuperkey(), kpCmdKpmInfo,
+		uintptr(unsafe.Pointer(kpBytePtr(name))),
+		uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	return strings.TrimRight(string(buf), "\x00\n"), r1, errno
+}
+
+func List() (string, error) {
+	return kpKpmList()
+}
+
 func kpKpmList() (string, error) {
 	buf := make([]byte, 4096)
 	r1, errno := kpSupercallRaw(kpSuperkey(), kpCmdKpmList, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0)
@@ -78,7 +115,7 @@ func kpKpmList() (string, error) {
 	return strings.TrimRight(out, "\x00\n"), nil
 }
 
-func kpKpmControl(name string, ctlArgs string) (string, error) {
+func KpmControl(name string, ctlArgs string) (string, error) {
 	namep := kpBytePtr(name)
 	argsp := kpBytePtr(ctlArgs)
 	if namep == nil || argsp == nil {
@@ -105,17 +142,13 @@ func kpKpmModuleAvailable(name string) bool {
 	}
 	// Probe the exact module we need instead of relying on the generic KPM list
 	// output shape. If ctl0("list") succeeds, the module is present and usable.
-	_, err := kpKpmControl(name, "list")
+	_, err := KpmControl(name, "list")
 	return err == nil
 }
 
-func kpXfqtraceHideAvailable() bool {
-	return kpKpmModuleAvailable(kpXfqtraceHideModuleName)
-}
-
-func kpSelectVmaHideBackend() (name string, registry bool, ok bool) {
+func SelectVmaHideBackend() (name string, registry bool, ok bool) {
 	if override := strings.TrimSpace(os.Getenv("XFINJECT_KPM_MODULE")); override != "" {
-		return override, override == kpXfqtraceHideModuleName, kpKpmModuleAvailable(override)
+		return override, override == XfqtraceHideModuleName, kpKpmModuleAvailable(override)
 	}
-	return kpXfqtraceHideModuleName, true, kpXfqtraceHideAvailable()
+	return XfqtraceHideModuleName, true, kpKpmModuleAvailable(XfqtraceHideModuleName)
 }

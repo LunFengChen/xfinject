@@ -1,6 +1,6 @@
-// Tiny setArgV0 stub for direct executable code-cave stage.
-// xfinject writes the full stage into another executable libandroid_runtime
-// function before forking; the child only needs a RW mailbox and a branch.
+// Compact cave stub. setArgV0 holds a 4-byte B here; the 4KiB stage sits at
+// +0x100 in the same unused libandroid_runtime function. The child only
+// allocates a RW mailbox and branches to the stage.
 .text
 .global _start
 _start:

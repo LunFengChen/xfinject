@@ -1,4 +1,4 @@
-package xfinject
+package mem
 
 import (
 	"encoding/binary"
@@ -7,6 +7,8 @@ import (
 	"os"
 	"syscall"
 	"unsafe"
+
+	"github.com/LunFengChen/xfinject/internal/logx"
 )
 
 const (
@@ -24,7 +26,34 @@ type remoteIovec struct {
 var (
 	ErrRemoteDiscardUnsupported = errors.New("remote private page discard unsupported")
 	remoteDiscardUnsupported    bool
+	remoteDiscardFallbackLogged bool
 )
+
+func LogDiscardFallback(err error) {
+	if remoteDiscardFallbackLogged {
+		return
+	}
+	remoteDiscardFallbackLogged = true
+	logx.L.Info("process_madvise unavailable; restoring trap bytes in place",
+		"error", err)
+}
+
+func DiscardTrapPageBestEffort(pid int, addr uint64, size int, reason string, attrs ...any) {
+	err := DiscardRemotePrivatePages(pid, addr, size)
+	logAttrs := append([]any{"pid", pid, "addr", addr}, attrs...)
+	if err == nil {
+		logx.L.Debug("trap page private copy discarded", append(logAttrs, "reason", reason)...)
+		return
+	}
+	if errors.Is(err, ErrRemoteDiscardUnsupported) {
+		LogDiscardFallback(err)
+		logx.L.Debug("trap page private-copy discard unavailable; continuing with byte-level restore",
+			append(logAttrs, "reason", reason, "error", err)...)
+		return
+	}
+	logx.L.Debug("trap page private-copy discard failed; continuing with byte-level restore",
+		append(logAttrs, "reason", reason, "error", err)...)
+}
 
 // WriteMem writes data into the target process's address space via /proc/<pid>/mem.
 // Requires PTRACE_MODE_ATTACH_FSCREDS — caller must be root or already attached.

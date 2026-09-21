@@ -13,12 +13,17 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/LunFengChen/xfinject/internal/android"
+	"github.com/LunFengChen/xfinject/internal/hide"
+	"github.com/LunFengChen/xfinject/internal/logx"
+	"github.com/LunFengChen/xfinject/internal/procfs"
+	"github.com/LunFengChen/xfinject/internal/spawn"
 )
 
 // Options describes one xfinject run.
 type Options struct {
 	PackageName     string
-	TargetPID       int
 	ProcessName     string
 	LibPaths        []string
 	AppFiles        []AppFileSpec
@@ -118,9 +123,6 @@ func Run(opts Options) (int, error) {
 	if opts.PackageName == "" {
 		return 0, fmt.Errorf("package name is required")
 	}
-	if err := validateProcessSelector(opts.TargetPID, opts.ProcessName); err != nil {
-		return 0, err
-	}
 	if len(opts.LibPaths) == 0 {
 		return 0, fmt.Errorf("at least one payload library is required")
 	}
@@ -128,45 +130,42 @@ func Run(opts Options) (int, error) {
 		opts.VmaHide = "auto"
 	}
 	if opts.Debug {
-		if err := SetLogLevel("debug"); err != nil {
-			logger.Error("set log level", "error", err)
+		if err := logx.SetLogLevel("debug"); err != nil {
+			logx.L.Error("set log level", "error", err)
 		}
 	}
-	SetVmaHideMode(opts.VmaHide)
+	hide.SetMode(opts.VmaHide)
 
-	logger.Info("xfinject start", "package", opts.PackageName, "payloads", len(opts.LibPaths), "target_pid", opts.TargetPID, "process_name", opts.ProcessName)
-	apiLevel := GetAndroidAPILevel()
-	logger.Debug("detected android api", "api", apiLevel)
+	logx.L.Info("xfinject start", "package", opts.PackageName, "payloads", len(opts.LibPaths),
+		"process_name", opts.ProcessName)
+	apiLevel := android.GetAndroidAPILevel()
+	logx.L.Debug("detected android api", "api", apiLevel)
 
-	if opts.TargetPID > 0 {
-		return runAttach(opts, apiLevel)
-	}
-
-	if opts.ForceStop && !opts.WaitForLaunch && AppProcessAlive(opts.PackageName) {
-		logger.Debug("force-stop", "package", opts.PackageName)
-		if err := ForceStopApp(opts.PackageName); err != nil {
-			logger.Warn("force-stop failed", "package", opts.PackageName, "error", err)
+	if opts.ForceStop && !opts.WaitForLaunch && procfs.AppProcessAlive(opts.PackageName) {
+		logx.L.Debug("force-stop", "package", opts.PackageName)
+		if err := android.ForceStopApp(opts.PackageName); err != nil {
+			logx.L.Warn("force-stop failed", "package", opts.PackageName, "error", err)
 		}
-		if !WaitForAppGone(opts.PackageName, 2*time.Second) {
-			logger.Warn("app still alive after force-stop", "package", opts.PackageName)
+		if !procfs.WaitForAppGone(opts.PackageName, 2*time.Second) {
+			logx.L.Warn("app still alive after force-stop", "package", opts.PackageName)
 		}
 	}
 
-	zygotePid, err := FindProcessPid("zygote64")
+	zygotePid, err := procfs.FindProcessPid("zygote64")
 	if err != nil {
 		return 0, fmt.Errorf("zygote64 not found: %w", err)
 	}
-	logger.Info("zygote located", "zygote_pid", zygotePid)
+	logx.L.Info("zygote located", "zygote_pid", zygotePid)
 
 	mainActivity := ""
 	if !opts.WaitForLaunch {
 		var err error
-		mainActivity, err = ResolveMainActivity(opts.PackageName)
+		mainActivity, err = android.ResolveMainActivity(opts.PackageName)
 		if err != nil {
-			logger.Warn("resolve activity failed", "package", opts.PackageName, "error", err)
+			logx.L.Warn("resolve activity failed", "package", opts.PackageName, "error", err)
 			mainActivity = fmt.Sprintf("%s/.MainActivity", opts.PackageName)
 		} else {
-			logger.Info("resolved activity", "package", opts.PackageName, "activity", mainActivity)
+			logx.L.Debug("resolved activity", "package", opts.PackageName, "activity", mainActivity)
 		}
 	}
 
@@ -174,7 +173,7 @@ func Run(opts Options) (int, error) {
 	cleanupStaged := func() {
 		for _, p := range stagedPaths {
 			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-				logger.Debug("staged payload cleanup failed", "path", p, "error", err)
+				logx.L.Debug("staged payload cleanup failed", "path", p, "error", err)
 			}
 		}
 	}
@@ -185,7 +184,7 @@ func Run(opts Options) (int, error) {
 			cleanupStaged()
 			return 0, fmt.Errorf("stage app file %d %q: %w", i, appFile.Source, err)
 		}
-		logger.Info("app file staged", "index", i, "path", staged)
+		logx.L.Info("app file staged", "index", i, "path", staged)
 	}
 
 	for i, libPath := range opts.LibPaths {
@@ -194,20 +193,11 @@ func Run(opts Options) (int, error) {
 			cleanupStaged()
 			return 0, fmt.Errorf("stage payload %d %q: %w", i, libPath, err)
 		}
-		logger.Debug("payload staged", "index", i, "path", stagedPath)
+		logx.L.Debug("payload staged", "index", i, "path", stagedPath)
 		stagedPaths = append(stagedPaths, stagedPath)
 	}
 
-	childPid, err := RunInjector(opts.PackageName, stagedPaths, zygotePid, mainActivity, apiLevel, !opts.WaitForLaunch, opts.WaitTimeout, opts.AutostartSymbol, opts.AutostartArg, StubStageAutoAnonFirst, TrapStrategyDirectStageCave, opts.TargetPID, opts.ProcessName)
-	if err != nil && shouldRetryDirectStage(err) && !opts.WaitForLaunch {
-		logger.Warn("direct stage unavailable; retrying with jni-setArgV0 stage", "package", opts.PackageName, "error", err)
-		if stopErr := ForceStopApp(opts.PackageName); stopErr != nil {
-			logger.Debug("force-stop before direct stage retry failed", "package", opts.PackageName, "error", stopErr)
-		} else {
-			_ = WaitForAppGone(opts.PackageName, 2*time.Second)
-		}
-		childPid, err = RunInjector(opts.PackageName, stagedPaths, zygotePid, mainActivity, apiLevel, !opts.WaitForLaunch, opts.WaitTimeout, opts.AutostartSymbol, opts.AutostartArg, StubStageAutoAnonFirst, TrapStrategyJniSetArgV0, opts.TargetPID, opts.ProcessName)
-	}
+	childPid, err := spawn.Run(opts.PackageName, stagedPaths, zygotePid, mainActivity, apiLevel, !opts.WaitForLaunch, opts.WaitTimeout, opts.AutostartSymbol, opts.AutostartArg, opts.ProcessName)
 	if err != nil {
 		cleanupStaged()
 		return childPid, err
@@ -219,56 +209,12 @@ func Run(opts Options) (int, error) {
 	return childPid, nil
 }
 
-func runAttach(opts Options, apiLevel int) (int, error) {
-	if !IsProcessAlive(opts.TargetPID) {
-		return 0, fmt.Errorf("target pid %d is not alive", opts.TargetPID)
-	}
-	stagedPaths := make([]string, 0, len(opts.LibPaths))
-	cleanup := func() {
-		for _, p := range stagedPaths {
-			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-				logger.Debug("attached payload cleanup failed", "path", p, "error", err)
-			}
-		}
-	}
-	for i, spec := range opts.AppFiles {
-		if _, err := stageAppFileCopy(opts.PackageName, spec); err != nil {
-			cleanup()
-			return 0, fmt.Errorf("stage app file %d %q: %w", i, spec.Source, err)
-		}
-	}
-	for i, path := range opts.LibPaths {
-		staged, err := stagePayloadCopy(opts.PackageName, path)
-		if err != nil {
-			cleanup()
-			return 0, fmt.Errorf("stage payload %d %q: %w", i, path, err)
-		}
-		stagedPaths = append(stagedPaths, staged)
-	}
-	pid, err := runAttachInjector(opts.PackageName, opts.TargetPID, stagedPaths, apiLevel, opts.WaitTimeout, opts.AutostartSymbol, opts.AutostartArg)
-	if err != nil {
-		cleanup()
-		return pid, err
-	}
-	return pid, nil
-}
-func shouldRetryDirectStage(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "stage mailbox timeout") ||
-		strings.Contains(msg, "trap patch size") && strings.Contains(msg, "exceeds symbol") ||
-		strings.Contains(msg, "stage path") && strings.Contains(msg, "too long for stub slot")
-}
-
 // RunCLI keeps the original command-line UX while allowing the implementation
 // to live in package xfinject.
 func RunCLI(args []string) int {
 	fs := flag.NewFlagSet("xfinjectd", flag.ContinueOnError)
 	pkgName := fs.String("pkg", "", "target package name (e.g. com.example.app)")
-	targetPID := fs.Int("pid", 0, "accept only this zygote child PID; the PID must be created after injection starts")
-	processName := fs.String("process-name", "", "accept only cmdline process name, exact or name:subprocess")
+	processName := fs.String("process-name", "", "zygote-path selector: exact cmdline argv0, including pkg:subprocess")
 	var libPaths stringSlice
 	var appFiles appFileSlice
 	fs.Var(&libPaths, "lib", "path to native library to inject (repeatable; injected in order); optional /path/src:dest_name keeps a stable staged file name")
@@ -288,9 +234,9 @@ func RunCLI(args []string) int {
 		return 2
 	}
 	if *logFile != "" {
-		closer, err := SetLogFile(*logFile)
+		closer, err := logx.SetLogFile(*logFile)
 		if err != nil {
-			logger.Error("open log file failed", "path", *logFile, "error", err)
+			logx.L.Error("open log file failed", "path", *logFile, "error", err)
 			return 1
 		}
 		defer closer.Close()
@@ -298,33 +244,28 @@ func RunCLI(args []string) int {
 	if *requestPath != "" {
 		data, err := os.ReadFile(*requestPath)
 		if err != nil {
-			logger.Error("read request failed", "path", *requestPath, "error", err)
+			logx.L.Error("read request failed", "path", *requestPath, "error", err)
 			return 1
 		}
 		allow, err := LoadAllowlist(*allowlistPath)
 		if err != nil {
-			logger.Error("load allowlist failed", "path", *allowlistPath, "error", err)
+			logx.L.Error("load allowlist failed", "path", *allowlistPath, "error", err)
 			return 1
 		}
 		result, err := RunRequestJSON(data, allow)
 		if err != nil {
-			logger.Error("request injection failed", "path", *requestPath, "error", err)
+			logx.L.Error("request injection failed", "path", *requestPath, "error", err)
 			return 1
 		}
-		logger.Info("request injection complete", "child_pid", result.ChildPID, "backend", result.Backend, "payloads", len(result.Payloads), "kpm", result.KPM)
+		logx.L.Info("request injection complete", "child_pid", result.ChildPID, "backend", result.Backend, "payloads", len(result.Payloads), "kpm", result.KPM)
 		return 0
 	}
 	if *pkgName == "" || len(libPaths) == 0 {
 		fs.Usage()
 		return 2
 	}
-	if *targetPID < 0 {
-		fmt.Fprintln(os.Stderr, "-pid must be non-negative")
-		return 2
-	}
 	_, err := Run(Options{
 		PackageName:     *pkgName,
-		TargetPID:       *targetPID,
 		ProcessName:     *processName,
 		LibPaths:        []string(libPaths),
 		AppFiles:        []AppFileSpec(appFiles),
@@ -337,7 +278,7 @@ func RunCLI(args []string) int {
 		AutostartArg:    *autostartArg,
 	})
 	if err != nil {
-		logger.Error("injection failed", "error", err)
+		logx.L.Error("injection failed", "error", err)
 		return 1
 	}
 	return 0
@@ -360,9 +301,9 @@ func streamLogcat(pkgName string, childPid int, tags []string) {
 		args[1] = "raw"
 		args = append(args, "-s")
 		args = append(args, tags...)
-		logger.Info("streaming logcat", "tags", strings.Join(tags, ","), "child_pid", childPid)
+		logx.L.Info("streaming logcat", "tags", strings.Join(tags, ","), "child_pid", childPid)
 	} else {
-		logger.Info("streaming logcat", "child_pid", childPid)
+		logx.L.Info("streaming logcat", "child_pid", childPid)
 	}
 
 	// Cancelling ctx kills the logcat process; both the child-death watcher and
@@ -381,7 +322,7 @@ func streamLogcat(pkgName string, childPid int, tags []string) {
 	defer stopChild(pkgName, childPid)
 
 	if err := cmd.Start(); err != nil {
-		logger.Warn("logcat start failed", "error", err)
+		logx.L.Warn("logcat start failed", "error", err)
 		return
 	}
 
@@ -391,7 +332,7 @@ func streamLogcat(pkgName string, childPid int, tags []string) {
 
 	// Watch the child and the operator. Pairing the pid with its start time
 	// avoids a pid-reuse false "alive" if the kernel recycles the pid mid-poll.
-	startTime, haveStartTime := procStartTime(childPid)
+	startTime, haveStartTime := procfs.ProcStartTime(childPid)
 	reason := make(chan string, 1)
 	go func() {
 		ticker := time.NewTicker(250 * time.Millisecond)
@@ -407,10 +348,10 @@ func streamLogcat(pkgName string, childPid int, tags []string) {
 			case <-ticker.C:
 				var gone bool
 				if haveStartTime {
-					cur, ok := procStartTime(childPid)
+					cur, ok := procfs.ProcStartTime(childPid)
 					gone = !ok || cur != startTime
 				} else {
-					gone = !IsProcessAlive(childPid)
+					gone = !procfs.IsProcessAlive(childPid)
 				}
 				if gone {
 					reason <- "child-exited"
@@ -425,12 +366,12 @@ func streamLogcat(pkgName string, childPid int, tags []string) {
 	select {
 	case r := <-reason:
 		if r == "interrupted" {
-			logger.Info("interrupted, stopping logcat", "child_pid", childPid)
+			logx.L.Info("interrupted, stopping logcat", "child_pid", childPid)
 		} else {
-			logger.Info("child exited, stopping logcat", "child_pid", childPid)
+			logx.L.Info("child exited, stopping logcat", "child_pid", childPid)
 		}
 	default:
-		logger.Info("logcat exited", "child_pid", childPid)
+		logx.L.Info("logcat exited", "child_pid", childPid)
 	}
 }
 
@@ -439,16 +380,16 @@ func streamLogcat(pkgName string, childPid int, tags []string) {
 // no sibling processes linger. It no-ops quietly when the app has already exited
 // on its own (the common case when the stream ended because the child died).
 func stopChild(pkgName string, childPid int) {
-	if childPid > 0 && IsProcessAlive(childPid) {
+	if childPid > 0 && procfs.IsProcessAlive(childPid) {
 		if err := syscall.Kill(childPid, syscall.SIGKILL); err != nil {
-			logger.Debug("kill child failed", "child_pid", childPid, "error", err)
+			logx.L.Debug("kill child failed", "child_pid", childPid, "error", err)
 		}
 	}
-	if AppProcessAlive(pkgName) {
-		if err := ForceStopApp(pkgName); err != nil {
-			logger.Warn("force-stop on exit failed", "package", pkgName, "error", err)
+	if procfs.AppProcessAlive(pkgName) {
+		if err := android.ForceStopApp(pkgName); err != nil {
+			logx.L.Warn("force-stop on exit failed", "package", pkgName, "error", err)
 		}
-		logger.Info("stopped target on exit", "package", pkgName)
+		logx.L.Info("stopped target on exit", "package", pkgName)
 	}
 }
 
@@ -467,97 +408,36 @@ func writeIntoAppSandbox(pkgName, name string, data []byte, perm os.FileMode, ui
 	for _, dir := range dirs {
 		dst := filepath.Join(dir, name)
 		if err := os.MkdirAll(dir, 0700); err != nil {
-			logger.Debug("mkdir failed", "path", dir, "error", err)
+			logx.L.Debug("mkdir failed", "path", dir, "error", err)
 			continue
 		}
 		if uid > 0 {
 			if err := syscall.Chown(dir, uid, -1); err != nil {
-				logger.Debug("chown dir failed", "path", dir, "uid", uid, "error", err)
+				logx.L.Debug("chown dir failed", "path", dir, "uid", uid, "error", err)
 			}
 		}
 		if err := restoreconPath(dir); err != nil {
-			logger.Debug("restorecon dir failed", "path", dir, "error", err)
+			logx.L.Debug("restorecon dir failed", "path", dir, "error", err)
 		}
 		if err := os.WriteFile(dst, data, perm); err != nil {
-			logger.Debug("write failed", "path", dst, "error", err)
+			logx.L.Debug("write failed", "path", dst, "error", err)
 			continue
 		}
 		if uid > 0 {
 			if err := syscall.Chown(dst, uid, -1); err != nil {
-				logger.Debug("chown failed", "path", dst, "uid", uid, "error", err)
+				logx.L.Debug("chown failed", "path", dst, "uid", uid, "error", err)
 			}
 		}
 		if err := os.Chmod(dst, perm); err != nil {
-			logger.Debug("chmod failed", "path", dst, "perm", perm, "error", err)
+			logx.L.Debug("chmod failed", "path", dst, "perm", perm, "error", err)
 		}
 		if err := restoreconPath(dst); err != nil {
-			logger.Debug("restorecon failed", "path", dst, "error", err)
+			logx.L.Debug("restorecon failed", "path", dst, "error", err)
 		}
-		logger.Debug("sandbox file written", "path", dst)
+		logx.L.Debug("sandbox file written", "path", dst)
 		return dst, nil
 	}
 	return "", fmt.Errorf("all staging directories failed for %s", name)
-}
-
-func writeStageIntoShortAppDir(pkgName string, data []byte, uid int) (string, error) {
-	name := "s"
-	dirs := []string{
-		fmt.Sprintf("/data/user/0/%s/files/f", pkgName),
-		fmt.Sprintf("/data/data/%s/files/f", pkgName),
-		// Fallback for very long package names where the stub's 60-byte path
-		// slot cannot fit ".../files/f/s". Still app-private and app-owned.
-		fmt.Sprintf("/data/user/0/%s/f", pkgName),
-	}
-	var lastErr error
-	for _, dir := range dirs {
-		dst := filepath.Join(dir, name)
-		if len(dst)+1 > STUB_STAGE_PATH_SIZE {
-			lastErr = fmt.Errorf("stage path %s too long for stub slot", dst)
-			logger.Debug("stage path too long", "path", dst, "max", STUB_STAGE_PATH_SIZE-1)
-			continue
-		}
-		if err := writeStageFile(dst, data, uid); err != nil {
-			lastErr = err
-			logger.Debug("write short stage failed", "path", dst, "error", err)
-			continue
-		}
-		logger.Debug("short stage written", "path", dst)
-		return dst, nil
-	}
-	if lastErr != nil {
-		return "", lastErr
-	}
-	return "", fmt.Errorf("no stage directory candidate for %s", pkgName)
-}
-
-func writeStageFile(dst string, data []byte, uid int) error {
-	dir := filepath.Dir(dst)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("mkdir stage dir %s: %w", dir, err)
-	}
-	if uid > 0 {
-		if err := syscall.Chown(dir, uid, -1); err != nil {
-			logger.Debug("chown stage dir failed", "path", dir, "uid", uid, "error", err)
-		}
-	}
-	if err := restoreconPath(dir); err != nil {
-		logger.Debug("restorecon stage dir failed", "path", dir, "error", err)
-	}
-	if err := os.WriteFile(dst, data, 0755); err != nil {
-		return fmt.Errorf("write stage %s: %w", dst, err)
-	}
-	if uid > 0 {
-		if err := syscall.Chown(dst, uid, -1); err != nil {
-			logger.Debug("chown stage failed", "path", dst, "uid", uid, "error", err)
-		}
-	}
-	if err := os.Chmod(dst, 0755); err != nil {
-		logger.Debug("chmod stage failed", "path", dst, "error", err)
-	}
-	if err := restoreconPath(dst); err != nil {
-		logger.Debug("restorecon stage failed", "path", dst, "error", err)
-	}
-	return nil
 }
 
 func restoreconPath(path string) error {
@@ -600,7 +480,7 @@ func stagePayloadCopy(pkgName string, srcPath string) (string, error) {
 			return "", err
 		}
 	}
-	return writeIntoAppSandbox(pkgName, name, payload, 0644, GetAppUID(pkgName))
+	return writeIntoAppSandbox(pkgName, name, payload, 0644, android.GetAppUID(pkgName))
 }
 
 func stageAppFileCopy(pkgName string, spec AppFileSpec) (string, error) {
@@ -618,5 +498,5 @@ func stageAppFileCopy(pkgName string, spec AppFileSpec) (string, error) {
 	if name == "." || name == "/" || name != filepath.Base(name) {
 		return "", fmt.Errorf("invalid destination name %q", name)
 	}
-	return writeIntoAppSandbox(pkgName, name, data, 0600, GetAppUID(pkgName))
+	return writeIntoAppSandbox(pkgName, name, data, 0600, android.GetAppUID(pkgName))
 }

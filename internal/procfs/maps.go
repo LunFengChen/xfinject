@@ -1,4 +1,4 @@
-package xfinject
+package procfs
 
 import (
 	"bufio"

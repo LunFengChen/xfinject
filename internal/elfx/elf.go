@@ -1,10 +1,12 @@
-package xfinject
+package elfx
 
 import (
 	"debug/elf"
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/LunFengChen/xfinject/internal/procfs"
 )
 
 // FindSymbolOffset returns the file/load offset of the named symbol.
@@ -70,6 +72,61 @@ func FindSymbolSize(libPath string, symbolName string) (uint64, error) {
 	return 0, fmt.Errorf("symbol %s not found in %s", symbolName, libPath)
 }
 
+// NamedSymbol is an ELF symbol name plus st_size.
+type NamedSymbol struct {
+	Name string
+	Size uint64
+}
+
+func collectFunctionSymbols(symbols []elf.Symbol, seen map[string]bool, out []NamedSymbol) []NamedSymbol {
+	for _, sym := range symbols {
+		if elf.ST_TYPE(sym.Info) != elf.STT_FUNC {
+			continue
+		}
+		bind := elf.ST_BIND(sym.Info)
+		if bind != elf.STB_GLOBAL && bind != elf.STB_WEAK {
+			continue
+		}
+		if sym.Name == "" || strings.HasPrefix(sym.Name, "$") || sym.Value == 0 {
+			continue
+		}
+		if seen[sym.Name] {
+			continue
+		}
+		seen[sym.Name] = true
+		out = append(out, NamedSymbol{Name: sym.Name, Size: sym.Size})
+	}
+	return out
+}
+
+// FindFunctionSymbols lists global/weak FUNC symbols in libPath. Callers pick a
+// code cave by size instead of baking in a particular C++ overload.
+func FindFunctionSymbols(libPath string) ([]NamedSymbol, error) {
+	f, err := os.Open(libPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	ef, err := elf.NewFile(f)
+	if err != nil {
+		return nil, err
+	}
+
+	seen := make(map[string]bool)
+	var out []NamedSymbol
+	if symbols, err := ef.DynamicSymbols(); err == nil {
+		out = collectFunctionSymbols(symbols, seen, out)
+	}
+	if symbols, err := ef.Symbols(); err == nil {
+		out = collectFunctionSymbols(symbols, seen, out)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no function symbols in %s", libPath)
+	}
+	return out, nil
+}
+
 // FindSymbolOffsetPrefix finds a symbol by prefix match. Needed for LLVM-suffixed
 // local symbols like "__dl__ZL6solist.llvm.XXXXX".
 func FindSymbolOffsetPrefix(libPath string, prefix string) (uint64, string, error) {
@@ -105,7 +162,7 @@ func FindSymbolOffsetPrefix(libPath string, prefix string) (uint64, string, erro
 // by combining the module's load base (from /proc/<pid>/maps) with the symbol's
 // file offset (from the on-disk ELF).
 func FindSymbolAddress(pid int, libPath string, libName string, symbolName string) (uint64, error) {
-	base, err := GetModuleBase(pid, libName)
+	base, err := procfs.GetModuleBase(pid, libName)
 	if err != nil {
 		return 0, err
 	}

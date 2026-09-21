@@ -1,4 +1,4 @@
-package xfinject
+package logx
 
 import (
 	"fmt"
@@ -14,7 +14,7 @@ import (
 	"github.com/muesli/termenv"
 )
 
-var logger *log.Logger
+var L *log.Logger
 
 var ansiSGR = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 
@@ -59,8 +59,8 @@ func SetLogFile(path string) (io.Closer, error) {
 	if err != nil {
 		return nil, err
 	}
-	logger.SetOutput(io.MultiWriter(os.Stdout, plainLogWriter{w: f}))
-	logger.Info("file logging enabled", "path", path)
+	L.SetOutput(io.MultiWriter(os.Stdout, plainLogWriter{w: f}))
+	L.Info("file logging enabled", "path", path)
 	return f, nil
 }
 
@@ -123,7 +123,7 @@ func init() {
 	// Paths / files.
 	pathStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(colYellow))
 	for _, k := range []string{
-		"path", "payload", "stage_path",
+		"path", "payload",
 	} {
 		styles.Values[k] = pathStyle
 	}
@@ -142,13 +142,13 @@ func init() {
 		styles.Values[k] = errStyle
 	}
 
-	logger = log.NewWithOptions(os.Stdout, log.Options{
+	L = log.NewWithOptions(os.Stdout, log.Options{
 		ReportTimestamp: false,
 		ReportCaller:    false,
 	})
-	logger.SetStyles(styles)
-	logger.SetColorProfile(termenv.TrueColor)
-	logger.SetLevel(log.InfoLevel)
+	L.SetStyles(styles)
+	L.SetColorProfile(termenv.TrueColor)
+	L.SetLevel(log.InfoLevel)
 }
 
 // SetLogLevel maps a string ("debug" | "info" | "warn" | "error") to the
@@ -158,13 +158,13 @@ func SetLogLevel(level string) error {
 	case "":
 		return nil
 	case "debug":
-		logger.SetLevel(log.DebugLevel)
+		L.SetLevel(log.DebugLevel)
 	case "info":
-		logger.SetLevel(log.InfoLevel)
+		L.SetLevel(log.InfoLevel)
 	case "warn", "warning":
-		logger.SetLevel(log.WarnLevel)
+		L.SetLevel(log.WarnLevel)
 	case "error":
-		logger.SetLevel(log.ErrorLevel)
+		L.SetLevel(log.ErrorLevel)
 	default:
 		return fmt.Errorf("unknown log level: %s", level)
 	}
