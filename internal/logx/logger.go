@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
@@ -17,6 +18,66 @@ import (
 var L *log.Logger
 
 var ansiSGR = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+const asyncLogQueue = 4096
+
+// asyncWriter copies formatted log lines onto a background writer so the
+// injector hot path is not blocked by adb/stdio or app-sandbox file I/O.
+type asyncWriter struct {
+	ch     chan []byte
+	done   chan struct{}
+	closed bool
+	mu     sync.Mutex
+}
+
+func newAsyncWriter(w io.Writer) *asyncWriter {
+	a := &asyncWriter{
+		ch:   make(chan []byte, asyncLogQueue),
+		done: make(chan struct{}),
+	}
+	go func() {
+		defer close(a.done)
+		for p := range a.ch {
+			_, _ = w.Write(p)
+		}
+	}()
+	return a
+}
+
+func (a *asyncWriter) Write(p []byte) (int, error) {
+	buf := make([]byte, len(p))
+	copy(buf, p)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return len(p), nil
+	}
+	select {
+	case a.ch <- buf:
+	default:
+		// Drop the oldest queued line so a debug flood cannot stall cloak.
+		select {
+		case <-a.ch:
+		default:
+		}
+		select {
+		case a.ch <- buf:
+		default:
+		}
+	}
+	return len(p), nil
+}
+
+func (a *asyncWriter) Close() error {
+	a.mu.Lock()
+	if !a.closed {
+		a.closed = true
+		close(a.ch)
+	}
+	a.mu.Unlock()
+	<-a.done
+	return nil
+}
 
 type plainLogWriter struct {
 	w io.Writer
@@ -48,9 +109,57 @@ func (w plainLogWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+type logOutputs struct {
+	stdout *asyncWriter
+	file   *asyncWriter
+	closer io.Closer
+}
+
+func (o *logOutputs) Close() error {
+	var err error
+	if o.file != nil {
+		err = o.file.Close()
+		o.file = nil
+	}
+	if o.closer != nil {
+		if cerr := o.closer.Close(); err == nil {
+			err = cerr
+		}
+		o.closer = nil
+	}
+	return err
+}
+
+// Flush drains queued log lines and closes async writers. Call it before
+// process exit so a debug flood still lands after injection finishes.
+func Flush() {
+	if currentOutputs == nil {
+		return
+	}
+	_ = currentOutputs.Close()
+	if currentOutputs.stdout != nil {
+		_ = currentOutputs.stdout.Close()
+		currentOutputs.stdout = nil
+	}
+	currentOutputs = nil
+	L.SetOutput(os.Stdout)
+}
+
+var currentOutputs *logOutputs
+
+func attachAsyncStdout() *asyncWriter {
+	if currentOutputs != nil && currentOutputs.stdout != nil {
+		return currentOutputs.stdout
+	}
+	stdout := newAsyncWriter(os.Stdout)
+	currentOutputs = &logOutputs{stdout: stdout}
+	return stdout
+}
+
 // SetLogFile appends logger output to path while retaining terminal output. The
 // file receives plain text without terminal color escape sequences. The caller
-// owns the returned closer and should close it after the run completes.
+// owns the returned closer and should close it after the run completes; Close
+// drains the async queue first so the last lines land on disk.
 func SetLogFile(path string) (io.Closer, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("log file path is empty")
@@ -59,9 +168,13 @@ func SetLogFile(path string) (io.Closer, error) {
 	if err != nil {
 		return nil, err
 	}
-	L.SetOutput(io.MultiWriter(os.Stdout, plainLogWriter{w: f}))
+	stdout := attachAsyncStdout()
+	fileW := newAsyncWriter(plainLogWriter{w: f})
+	outs := &logOutputs{stdout: stdout, file: fileW, closer: f}
+	currentOutputs = outs
+	L.SetOutput(io.MultiWriter(stdout, fileW))
 	L.Info("file logging enabled", "path", path)
-	return f, nil
+	return outs, nil
 }
 
 // Catppuccin Mocha palette
@@ -149,6 +262,7 @@ func init() {
 	L.SetStyles(styles)
 	L.SetColorProfile(termenv.TrueColor)
 	L.SetLevel(log.InfoLevel)
+	L.SetOutput(attachAsyncStdout())
 }
 
 // SetLogLevel maps a string ("debug" | "info" | "warn" | "error") to the

@@ -16,3 +16,8 @@ func SetLogFile(path string) (io.Closer, error) {
 func SetLogLevel(level string) error {
 	return logx.SetLogLevel(level)
 }
+
+// Flush drains queued log lines. The CLI calls this before exit.
+func Flush() {
+	logx.Flush()
+}

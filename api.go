@@ -233,6 +233,7 @@ func RunCLI(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	defer logx.Flush()
 	if *logFile != "" {
 		closer, err := logx.SetLogFile(*logFile)
 		if err != nil {
