@@ -98,42 +98,47 @@ func installTrap(zygotePid int, libPaths []string, autostartSymbol, autostartArg
 	if codeSymbolSize > 0 && codeSymbolSize < uint64(codePatchSize) {
 		return nil, fmt.Errorf("code patch size %d exceeds code symbol %s size %d in %s", codePatchSize, codeSymbol, codeSymbolSize, libAndroidPath)
 	}
-	if int(trapOff)+trapPatchSize > len(libAndroidBytes) {
+	trapHealSize := trapPatchSize
+	if trapSymbolSize > uint64(trapPatchSize) {
+		trapHealSize = int(trapSymbolSize)
+	}
+	if int(trapOff)+trapHealSize > len(libAndroidBytes) {
 		return nil, fmt.Errorf("trap offset %d+%d exceeds %s size %d",
-			trapOff, trapPatchSize, libAndroidPath, len(libAndroidBytes))
+			trapOff, trapHealSize, libAndroidPath, len(libAndroidBytes))
 	}
 	if int(codeOff)+codePatchSize > len(libAndroidBytes) {
 		return nil, fmt.Errorf("code offset %d+%d exceeds %s size %d",
 			codeOff, codePatchSize, libAndroidPath, len(libAndroidBytes))
 	}
-	trapDiskBytes := libAndroidBytes[trapOff : int(trapOff)+trapPatchSize]
+	trapDiskBytes := libAndroidBytes[trapOff : int(trapOff)+trapHealSize]
 	codeDiskBytes := libAndroidBytes[codeOff : int(codeOff)+codePatchSize]
 
-	trapOrigBackup, err := mem.ReadMem(zygotePid, trapAddr, trapPatchSize)
-	if err != nil || len(trapOrigBackup) != trapPatchSize {
-		return nil, fmt.Errorf("read trap bytes: len=%d err=%w", len(trapOrigBackup), err)
+	trapLive, err := mem.ReadMem(zygotePid, trapAddr, trapHealSize)
+	if err != nil || len(trapLive) != trapHealSize {
+		return nil, fmt.Errorf("read trap bytes: len=%d err=%w", len(trapLive), err)
 	}
 	codeOrigBackup, err := mem.ReadMem(zygotePid, codeAddr, codePatchSize)
 	if err != nil || len(codeOrigBackup) != codePatchSize {
 		return nil, fmt.Errorf("read code cave bytes: len=%d err=%w", len(codeOrigBackup), err)
 	}
-	logx.L.Debug("original bytes captured", "trap_addr", trapAddr, "trap_size", len(trapOrigBackup),
-		"code_addr", codeAddr, "code_size", len(codeOrigBackup),
-		"trap_matches_disk", bytes.Equal(trapOrigBackup, trapDiskBytes),
+	logx.L.Debug("original bytes captured", "trap_addr", trapAddr, "trap_size", trapPatchSize,
+		"trap_heal_size", trapHealSize, "code_addr", codeAddr, "code_size", len(codeOrigBackup),
+		"trap_matches_disk", bytes.Equal(trapLive, trapDiskBytes),
 		"code_matches_disk", bytes.Equal(codeOrigBackup, codeDiskBytes))
-	if !bytes.Equal(trapOrigBackup, trapDiskBytes) {
+	if !bytes.Equal(trapLive, trapDiskBytes) {
 		logx.L.Warn("zygote trap differs from on-disk; self-healing before injection",
-			"addr", trapAddr, "size", trapPatchSize, "symbol", trapSymbol)
+			"addr", trapAddr, "size", trapHealSize, "symbol", trapSymbol)
 		if err := mem.WriteMem(zygotePid, trapAddr, trapDiskBytes); err != nil {
 			return nil, fmt.Errorf("self-heal write: %w", err)
 		}
-		verify, err := mem.ReadMem(zygotePid, trapAddr, trapPatchSize)
+		verify, err := mem.ReadMem(zygotePid, trapAddr, trapHealSize)
 		if err != nil || !bytes.Equal(verify, trapDiskBytes) {
 			return nil, fmt.Errorf("self-heal verify failed: trap bytes still differ from disk")
 		}
-		logx.L.Debug("zygote trap self-healed from disk", "addr", trapAddr)
-		trapOrigBackup = trapDiskBytes
+		logx.L.Debug("zygote trap self-healed from disk", "addr", trapAddr, "size", trapHealSize)
+		trapLive = trapDiskBytes
 	}
+	trapOrigBackup := trapLive[:trapPatchSize]
 	if !bytes.Equal(codeOrigBackup, codeDiskBytes) {
 		logx.L.Warn("zygote code cave differs from on-disk; self-healing before injection",
 			"addr", codeAddr, "size", codePatchSize, "symbol", codeSymbol)
