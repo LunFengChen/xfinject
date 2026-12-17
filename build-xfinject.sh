@@ -6,7 +6,7 @@ mkdir -p "$OUT" "$OUT/tmp"
 cd "$ROOT"
 
 GO_BIN="${GO_BIN:-go}"
-ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK:-/home/xiaofeng/Android/Sdk/ndk/27.0.12077973}}"
+ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK:-$HOME/Android/Sdk/ndk/27.0.12077973}}"
 NDK_HOST="${NDK_HOST:-linux-x86_64}"
 API="${API:-23}"
 CC_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$NDK_HOST/bin/aarch64-linux-android${API}-clang"
