@@ -59,21 +59,36 @@ func ClassifyChild(pkgName, processName, argv0 string, argvOK bool, procUID int,
 	return ChildWait, "waiting-uid"
 }
 
-// StartVmPrefix matches every AndroidRuntime::startVm overload.
-// Zygote has already run startVm before we patch, so the function body is a
-// safe 4KiB cave during spawn; the encoding (one vs two trailing bools) is
-// not baked in.
-const StartVmPrefix = "_ZN7android14AndroidRuntime7startVmE"
+// startVm cave tokens stay stable across the one-bool / two-bool overloads.
+// Itanium keeps these identifier spellings inside the mangled name.
+var startVmTokens = []string{"startVm", "AndroidRuntime", "JavaVM", "JNIEnv"}
 
-// FilterSymbolsByPrefix keeps ELF function symbols whose names start with prefix.
-func FilterSymbolsByPrefix(cands []elfx.NamedSymbol, prefix string) []elfx.NamedSymbol {
+func FilterSymbolsContaining(cands []elfx.NamedSymbol, token string) []elfx.NamedSymbol {
 	var out []elfx.NamedSymbol
 	for _, cand := range cands {
-		if strings.HasPrefix(cand.Name, prefix) {
+		if strings.Contains(cand.Name, token) {
 			out = append(out, cand)
 		}
 	}
 	return out
+}
+
+func FilterStartVmSymbols(cands []elfx.NamedSymbol) []elfx.NamedSymbol {
+	out := cands
+	for _, token := range startVmTokens {
+		out = FilterSymbolsContaining(out, token)
+	}
+	return out
+}
+
+// PickStartVmSymbol keeps symbols that look like AndroidRuntime::startVm(
+// JavaVM**, JNIEnv**, ...), then picks the largest one that fits minSize.
+func PickStartVmSymbol(cands []elfx.NamedSymbol, minSize uint64, skip map[string]bool) (string, uint64, bool) {
+	name, sz, err := PickCodeCaveSymbol(FilterStartVmSymbols(cands), minSize, skip)
+	if err != nil {
+		return "", 0, false
+	}
+	return name, sz, true
 }
 
 // PickCodeCaveSymbol chooses the largest function that can hold minSize bytes.
@@ -117,10 +132,8 @@ func ResolveStageCodeCave(libPath string, minSize uint64, exclude ...string) (st
 			skip[name] = true
 		}
 	}
-	if preferred := FilterSymbolsByPrefix(cands, StartVmPrefix); len(preferred) > 0 {
-		if sym, sz, prefErr := PickCodeCaveSymbol(preferred, minSize, skip); prefErr == nil {
-			return sym, sz, false, nil
-		}
+	if name, sz, ok := PickStartVmSymbol(cands, minSize, skip); ok {
+		return name, sz, false, nil
 	}
 	sym, sz, err := PickCodeCaveSymbol(cands, minSize, skip)
 	if err != nil {

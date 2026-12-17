@@ -2,7 +2,6 @@ package spawn
 
 import (
 	"os"
-	"strings"
 	"testing"
 
 	"github.com/LunFengChen/xfinject/internal/elfx"
@@ -39,29 +38,50 @@ func TestPickCodeCaveSymbol(t *testing.T) {
 	}
 }
 
-func TestFilterStartVmOverloads(t *testing.T) {
+func TestPickStartVmSymbol(t *testing.T) {
 	oneBool := "_ZN7android14AndroidRuntime7startVmEPP7_JavaVMPP7_JNIEnvb"
 	twoBool := "_ZN7android14AndroidRuntime7startVmEPP7_JavaVMPP7_JNIEnvbb"
 	other := elfx.NamedSymbol{Name: "_Z34register_android_media_AudioSystemP7_JNIEnv", Size: 20000}
-	cands := []elfx.NamedSymbol{
+	wrongClass := elfx.NamedSymbol{Name: "_ZN7android7Runtime7startVmEPP7_JavaVMPP7_JNIEnvb", Size: 20000}
+	minSize := uint64(shellcode.CAVE_SIZE)
+
+	got := FilterStartVmSymbols([]elfx.NamedSymbol{
+		{Name: oneBool, Size: 7360},
+		other,
+		wrongClass,
+		{Name: twoBool, Size: 10052},
+	})
+	if len(got) != 2 {
+		t.Fatalf("token filter: got %d want 2", len(got))
+	}
+
+	name, sz, ok := PickStartVmSymbol([]elfx.NamedSymbol{
 		{Name: oneBool, Size: 7360},
 		other,
 		{Name: twoBool, Size: 10052},
-	}
-	got := FilterSymbolsByPrefix(cands, StartVmPrefix)
-	if len(got) != 2 {
-		t.Fatalf("startVm overloads: got %d want 2", len(got))
-	}
-	name, sz, err := PickCodeCaveSymbol(got, uint64(shellcode.CAVE_SIZE), nil)
-	if err != nil || name != twoBool || sz != 10052 {
-		t.Fatalf("prefer larger startVm overload: got %q sz=%d err=%v", name, sz, err)
+	}, minSize, nil)
+	if !ok || name != twoBool || sz != 10052 {
+		t.Fatalf("largest matching startVm: got %q sz=%d ok=%v", name, sz, ok)
 	}
 
-	// startVm beats a larger unrelated function: that is the spawn-safety rule.
-	onlyOne := FilterSymbolsByPrefix([]elfx.NamedSymbol{{Name: oneBool, Size: 7360}, other}, StartVmPrefix)
-	name, sz, err = PickCodeCaveSymbol(onlyOne, uint64(shellcode.CAVE_SIZE), nil)
-	if err != nil || name != oneBool || sz != 7360 {
-		t.Fatalf("android 10 startVm over larger JNI registrar: got %q sz=%d err=%v", name, sz, err)
+	name, sz, ok = PickStartVmSymbol([]elfx.NamedSymbol{
+		{Name: oneBool, Size: 7360},
+		other,
+		wrongClass,
+	}, minSize, nil)
+	if !ok || name != oneBool || sz != 7360 {
+		t.Fatalf("android 10 startVm over larger non-AndroidRuntime: got %q sz=%d ok=%v", name, sz, ok)
+	}
+
+	if _, _, ok := PickStartVmSymbol([]elfx.NamedSymbol{other, wrongClass}, minSize, nil); ok {
+		t.Fatal("JNIEnv-only or missing AndroidRuntime should miss")
+	}
+
+	if _, _, ok := PickStartVmSymbol([]elfx.NamedSymbol{
+		{Name: oneBool, Size: 256},
+		other,
+	}, minSize, nil); ok {
+		t.Fatal("too-small startVm should miss")
 	}
 }
 
@@ -88,8 +108,9 @@ func TestAndroid10LibandroidRuntimeTrapSelection(t *testing.T) {
 	if err != nil || fallback || caveSize < uint64(shellcode.CAVE_SIZE) {
 		t.Fatalf("A10 cave: name=%s size=%d fallback=%v err=%v", cave, caveSize, fallback, err)
 	}
-	if !strings.HasPrefix(cave, StartVmPrefix) {
-		t.Fatalf("A10 cave should be startVm, got %s", cave)
+	want := "_ZN7android14AndroidRuntime7startVmEPP7_JavaVMPP7_JNIEnvb"
+	if cave != want {
+		t.Fatalf("A10 cave should be one-bool startVm, got %s", cave)
 	}
 }
 
