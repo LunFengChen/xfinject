@@ -19,11 +19,11 @@ fi
 
 # Device CLI: useful for standalone smoke tests and xfinjectd prototype.
 GOOS=android GOARCH=arm64 CGO_ENABLED=0 GOTMPDIR="$OUT/tmp" \
-  "$GO_BIN" build -trimpath -ldflags='-s -w' -o "$OUT/xfinjectd" ./cmd/xfinjectd
+  "$GO_BIN" build -buildvcs=false -trimpath -ldflags='-s -w' -o "$OUT/xfinjectd" ./cmd/xfinjectd
 
 # C ABI shared library: intended to be wrapped by future native daemon/service.
 GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC="$CC_BIN" CXX="$CXX_BIN" GOTMPDIR="$OUT/tmp" \
-  "$GO_BIN" build -trimpath -ldflags='-s -w' -buildmode=c-shared -o "$OUT/libxfinject.so" ./cmd/libxfinject
+  "$GO_BIN" build -buildvcs=false -trimpath -ldflags='-s -w' -buildmode=c-shared -o "$OUT/libxfinject.so" ./cmd/libxfinject
 
 file "$OUT/xfinjectd" "$OUT/libxfinject.so"
 

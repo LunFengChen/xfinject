@@ -81,7 +81,7 @@ on_build(function(target)
 	end
 
 	print("Building xfinjectd for android/arm64 ...")
-	os.vrunv("go", { "build", "-trimpath", "-ldflags=-s -w", "-o", output, "./cmd/xfinjectd" }, {
+	os.vrunv("go", { "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", output, "./cmd/xfinjectd" }, {
 		envs = {
 			GOOS = "android",
 			GOARCH = "arm64",
