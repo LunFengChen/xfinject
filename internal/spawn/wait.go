@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/LunFengChen/xfinject/internal/hide"
 	"github.com/LunFengChen/xfinject/internal/logx"
 	"github.com/LunFengChen/xfinject/internal/mem"
 	"github.com/LunFengChen/xfinject/internal/procfs"
@@ -141,7 +140,8 @@ stageDetectLoop:
 			}
 			// Second pass: find the stage mailbox and match the pid + status that
 			// stage_dlopen wrote. The stub stores the RX stage mapping base in the
-			// debug slot before branching so we can hide that executable VMA too.
+			// debug slot before branching so we can locate and restore the cave
+			// after injection.
 			var candidateMailbox uint64
 			var candidateStageCode uint64
 			var candidateSetArgV0 uint64
@@ -299,11 +299,6 @@ stageDetectLoop:
 					childPid = pid
 					childMailboxAddr = candidateMailbox
 					childStageCodeAddr = candidateStageCode
-					if err := hide.RegisterSession(childPid, targetUID, pkgName); err != nil {
-						logx.L.Warn("vma_hide session register failed (non-fatal)", "child_pid", childPid, "uid", targetUID, "error", err)
-					} else if hide.Usable() {
-						logx.L.Info("vma_hide session registered", "child_pid", childPid, "uid", targetUID, "package", pkgName)
-					}
 					logx.L.Info("stage child accepted",
 						"child_pid", childPid,
 						"mailbox", childMailboxAddr,

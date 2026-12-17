@@ -12,8 +12,8 @@
 //        - dlopen(path[i], RTLD_NOW, NULL)
 //        - publish the handle, then unlink the staged copy from disk
 //        - publish loaded=i+1, then spin until the injector acks gate>=i+2
-//          (it has hidden the VMAs + unlinked the soinfo for payload i by
-//          then, so it is safe to load the next one).
+//          (it has unlinked the soinfo for payload i by then, so it is
+//          safe to load the next one).
 //   4) status=3, madvise the trap pages back to file-backed, return to caller.
 //
 // gate (injector-written) and loaded (stage-written) are monotonic counters:

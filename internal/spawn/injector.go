@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/LunFengChen/xfinject/internal/android"
-	"github.com/LunFengChen/xfinject/internal/hide"
 	"github.com/LunFengChen/xfinject/internal/logx"
 	"github.com/LunFengChen/xfinject/internal/procfs"
 )
@@ -80,17 +79,6 @@ func Run(pkgName string, libPaths []string, zygotePid int, mainActivity string, 
 		return 0, fmt.Errorf("resolve uid for %s", pkgName)
 	}
 	logx.L.Debug("resolved app uid", "package", pkgName, "uid", targetUID)
-
-	// Clear any stale per-UID entries from a previous injection into this app.
-	// This is intentionally forced even when the current run has --vma-hide=never:
-	// KPM state is kernel-global and may outlive the previous xfinject process,
-	// so an old xfqtrace-hide entry can hide the newly-created stage mapping from
-	// /proc/<pid>/maps before this run has opted into hiding anything.
-	if err := hide.ClearUID(targetUID, true); err != nil {
-		logx.L.Debug("clear stale vma_hide", "uid", targetUID, "error", err)
-	} else {
-		logx.L.Debug("cleared stale vma_hide", "uid", targetUID)
-	}
 
 	trap, err := installTrap(zygotePid, libPaths, autostartSymbol, autostartArg)
 	if err != nil {

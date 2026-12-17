@@ -8,9 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"github.com/LunFengChen/xfinject/internal/android"
-	"github.com/LunFengChen/xfinject/internal/logx"
 )
 
 const (
@@ -24,54 +21,20 @@ const (
 // Payloads can be referenced by stable IDs from an allowlist, or by direct paths
 // only when the allowlist explicitly permits debug prefixes.
 type Request struct {
-	PackageName     string      `json:"package"`
-	ProcessName     string      `json:"process_name,omitempty"`
-	PayloadID       string      `json:"payload_id,omitempty"`
-	PayloadIDs      []string    `json:"payload_ids,omitempty"`
-	PayloadPath     string      `json:"payload_path,omitempty"`
-	PayloadPaths    []string    `json:"payload_paths,omitempty"`
-	Backend         string      `json:"backend,omitempty"`
-	VmaHide         string      `json:"vma_hide,omitempty"`
-	Debug           bool        `json:"debug,omitempty"`
-	Logcat          bool        `json:"logcat,omitempty"`
-	LogTags         []string    `json:"log_tags,omitempty"`
-	ForceStop       *bool       `json:"force_stop,omitempty"`
-	WaitForLaunch   bool        `json:"wait_for_launch,omitempty"`
-	AutostartSymbol string      `json:"autostart_symbol,omitempty"`
-	AutostartArg    string      `json:"autostart_arg,omitempty"`
-	Hide            HideRequest `json:"hide,omitempty"`
-}
-
-// HideRequest is the service contract for kernel-side maps hiding via
-// xfqtrace-hide KPM. Mode maps onto the same vma_hide switch as the CLI:
-// "none"/"never", "kpm"/"always", or "auto".
-type HideRequest struct {
-	Enabled     bool   `json:"enabled,omitempty"`
-	Mode        string `json:"mode,omitempty"` // "none" | "never" | "kpm" | "always" | "auto"
-	ProcPath    string `json:"proc_path,omitempty"`
-	ClearBefore bool   `json:"clear_before,omitempty"`
-}
-
-func resolveHideVmaMode(hide HideRequest, vmaHide string) (string, error) {
-	if strings.TrimSpace(vmaHide) != "" {
-		return vmaHide, nil
-	}
-	mode := strings.ToLower(strings.TrimSpace(hide.Mode))
-	switch mode {
-	case "":
-		if hide.Enabled {
-			return "always", nil
-		}
-		return "auto", nil
-	case "kpm", "always":
-		return "always", nil
-	case "none", "never":
-		return "never", nil
-	case "auto":
-		return "auto", nil
-	default:
-		return "", fmt.Errorf("unsupported hide mode %q", hide.Mode)
-	}
+	PackageName     string   `json:"package"`
+	ProcessName     string   `json:"process_name,omitempty"`
+	PayloadID       string   `json:"payload_id,omitempty"`
+	PayloadIDs      []string `json:"payload_ids,omitempty"`
+	PayloadPath     string   `json:"payload_path,omitempty"`
+	PayloadPaths    []string `json:"payload_paths,omitempty"`
+	Backend         string   `json:"backend,omitempty"`
+	Debug           bool     `json:"debug,omitempty"`
+	Logcat          bool     `json:"logcat,omitempty"`
+	LogTags         []string `json:"log_tags,omitempty"`
+	ForceStop       *bool    `json:"force_stop,omitempty"`
+	WaitForLaunch   bool     `json:"wait_for_launch,omitempty"`
+	AutostartSymbol string   `json:"autostart_symbol,omitempty"`
+	AutostartArg    string   `json:"autostart_arg,omitempty"`
 }
 
 // Result is returned by request-mode callers and is intentionally JSON-friendly
@@ -80,7 +43,6 @@ type Result struct {
 	ChildPID int      `json:"child_pid"`
 	Payloads []string `json:"payloads"`
 	Backend  string   `json:"backend"`
-	KPM      string   `json:"kpm,omitempty"`
 }
 
 type PayloadDefinition struct {
@@ -165,27 +127,6 @@ func RunRequest(req Request, allow *Allowlist) (*Result, error) {
 		return nil, err
 	}
 
-	vmaHide, err := resolveHideVmaMode(req.Hide, req.VmaHide)
-	if err != nil {
-		return nil, err
-	}
-	kpmStatus := "disabled"
-	if req.Hide.Enabled || req.Hide.Mode != "" {
-		kpmStatus = "requested"
-	}
-	if req.Hide.ClearBefore && vmaHide != "never" {
-		client := ProcKPMClient{Path: req.Hide.ProcPath}
-		if err := client.ClearUID(android.GetAppUID(req.PackageName)); err != nil {
-			logx.L.Warn("kpm clear before injection failed", "package", req.PackageName, "error", err)
-			kpmStatus = "clear-failed"
-		} else {
-			kpmStatus = "precleared"
-		}
-	}
-	if vmaHide == "never" {
-		kpmStatus = "disabled"
-	}
-
 	forceStop := true
 	if req.ForceStop != nil {
 		forceStop = *req.ForceStop
@@ -197,7 +138,6 @@ func RunRequest(req Request, allow *Allowlist) (*Result, error) {
 		Debug:           req.Debug,
 		Logcat:          req.Logcat,
 		LogTags:         req.LogTags,
-		VmaHide:         vmaHide,
 		ForceStop:       forceStop,
 		WaitForLaunch:   req.WaitForLaunch,
 		AutostartSymbol: req.AutostartSymbol,
@@ -206,7 +146,7 @@ func RunRequest(req Request, allow *Allowlist) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Result{ChildPID: childPid, Payloads: payloads, Backend: backend, KPM: kpmStatus}, nil
+	return &Result{ChildPID: childPid, Payloads: payloads, Backend: backend}, nil
 }
 
 func ResolvePayloads(req Request, allow *Allowlist) ([]string, error) {
@@ -322,34 +262,4 @@ func verifySHA256(path, wantHex string) error {
 		return fmt.Errorf("sha256 mismatch got=%s want=%s", got, wantHex)
 	}
 	return nil
-}
-
-// ProcKPMClient is a tiny placeholder for the future kernel/KPM hide ABI.
-type ProcKPMClient struct {
-	Path string
-}
-
-func (c ProcKPMClient) path() string {
-	if c.Path == "" {
-		return "xfqtrace-hide:kpm"
-	}
-	return c.Path
-}
-
-func (c ProcKPMClient) ClearUID(uid int) error {
-	if uid <= 0 {
-		return fmt.Errorf("invalid uid %d", uid)
-	}
-	return os.WriteFile(c.path(), []byte(fmt.Sprintf("clear %d\n", uid)), 0600)
-}
-
-func (c ProcKPMClient) Add(uid int, start, end uint64, tag string) error {
-	if uid <= 0 || start == 0 || end <= start {
-		return fmt.Errorf("invalid hide range uid=%d start=0x%x end=0x%x", uid, start, end)
-	}
-	if tag == "" {
-		tag = "payload"
-	}
-	line := fmt.Sprintf("add %d 0x%x 0x%x %s\n", uid, start, end, tag)
-	return os.WriteFile(c.path(), []byte(line), 0600)
 }

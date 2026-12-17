@@ -35,8 +35,7 @@ The scanner runs **inside the target app's UID sandbox**. It can:
 - Read thread names, signal masks, cwd, environment
 
 It cannot read other processes' `/proc/<pid>/*` (SELinux + UID isolation), and it
-cannot read kernel ring buffers. The injector plus optional `xfqtrace-hide` KPM
-run outside that sandbox.
+cannot read kernel ring buffers. The injector runs outside that sandbox.
 
 ---
 
@@ -53,7 +52,7 @@ host                                         device (rooted)
                               │                                             │
                               │  1. detect API from build.prop              │
                               │  2. resolve app UID                         │
-                              │  3. clear stale xfqtrace-hide entries       │
+                              │  3. force-stop the package                  │
                               │  4. force-stop pkg, wait until gone         │
                               │  5. stage payload → files/.org.chromium.*   │
                               │  6. resolve setArgV0 + startVm + dlopen     │
@@ -65,8 +64,8 @@ host                                         device (rooted)
                               │ 11. gate=1 → real setArgV0               │  │
                               │ 12. accept by argv0+uid, or reject       │  ┌┴──────────────────┐
                               │ 13. gate each payload dlopen             ├──┤ child             │
-                              │ 14. delayed soinfo unlink + VMA hide     │  │  mmap RW mailbox  │
-                              │ 15. hide mailbox VMA, restore cave       │  │  BR to cave stage │
+                              │ 14. delayed soinfo unlink                │  │  mmap RW mailbox  │
+                              │ 15. restore cave                         │  │  BR to cave stage │
                               │ 16. exit                                 │  │  status=1 ready   │
                               └──────────────────────────────────────────┘  │  BLR real setArgV0│
                                                                             │  dlopen / unlink  │
@@ -192,39 +191,14 @@ stored in bionic's soinfo, then patches the previous node's `next` (or the head)
 The walker probes a small window of `realpath` offsets and accepts only
 `/`-prefixed decodes, so AOSP struct drift across API levels is absorbed.
 
-### 6. `/proc/maps` hiding
-
-Optional `xfqtrace-hide` KPM. `-vma-hide` is `auto` (use it iff loaded), `always`,
-or `never`. JSON `hide.mode` maps onto the same switch (`kpm`/`always`,
-`none`/`never`). Top-level `vma_hide` wins.
-
-When active, listed VMAs disappear from `/proc/<pid>/maps` and `smaps` **only for
-readers whose UID matches**. Root always bypasses. Pages stay mapped.
-
-Hidden ranges:
-
-- 3 payload PT_LOAD segments (`r-xp`, `r--p`, `rw-p`)
-- Bionic guard pages (`---p`) touching a payload boundary
-- `[anon:.bss]` after the last payload segment
-- the 4 KB anonymous RW mailbox
-
-The stage itself lives in the restored `startVm` cave, so there is no extra RX
-mapping to hide. Satellite discovery is fixed-point: each new region extends the
-boundary set, so `r-xp ↔ ---p ↔ r--p ↔ ---p ↔ rw-p ↔ [anon:.bss]` is absorbed in
-one pass.
-
-Stale per-UID entries from a previous run are cleared at the start of
-`spawn.Run`, even when this run is `-vma-hide=never`. KPM state outlives the
-injector process.
-
-### 7. Filesystem
+### 6. Filesystem
 
 The staged payload is `/data/user/0/<pkg>/files/.org.chromium.<rand>.tmp`. After
 `dlopen`, the **stage** `unlinkat`s from inside the child, so the syscall looks
 like app file activity. The inode stays alive through the mapped segments. The
 user's `-lib` source is never opened by the stage.
 
-### 8. Injector binary
+### 7. Injector binary
 
 `./build-xfinject.sh` / `xmake b injector` use `-trimpath -ldflags="-s -w"`.
 `xmake run` pushes to `/data/local/tmp/app_process_XXXX` and deletes it after
@@ -239,9 +213,9 @@ cmd/xfinjectd/            CLI
 cmd/libxfinject/          c-shared wrapper
 api.go, service.go        public package xfinject
 internal/spawn            zygote trap, child wait, cloak
-internal/hide             soinfo unlink + KPM maps hide
+internal/hide             soinfo unlink
 internal/shellcode        cave stub / dlopen stage embed
-internal/{logx,procfs,mem,elfx,android,kpm}
+internal/{logx,procfs,mem,elfx,android}
 asm/cave_stub.s           cave stub → internal/shellcode/cave_stub.bin
 asm/stage_dlopen.s        4 KB stage → internal/shellcode/stage_dlopen.bin
 ```
@@ -266,8 +240,7 @@ go test ./... -count=1
 xmake b injector             # dist/injector (same CLI, android/arm64)
 ```
 
-Needs a rooted device (`su` / `sx`). `xfqtrace-hide.kpm` is optional; without it,
-soinfo unlink and on-disk cleanup still run. Root must be able to write
+Needs a rooted device (`su` / `sx`). Root must be able to write
 `/proc/<pid>/mem` for zygote.
 
 ## Usage
@@ -278,28 +251,26 @@ soinfo unlink and on-disk cleanup still run. Root must be able to write
 ./xfinjectd -pkg com.example.app -lib /path/to/libfoo.so -debug
 ./xfinjectd -pkg com.example.app -lib /path/to/libfoo.so -logcat
 ./xfinjectd -pkg com.example.app -lib /path/to/libfoo.so -logtag MyTag
-./xfinjectd -pkg com.example.app -lib /path/to/libfoo.so -vma-hide=never
 
 # Durable log in the app private dir.
 ./xfinjectd -pkg com.example.app -lib /path/to/libfoo.so \
   -log-file /data/user/0/com.example.app/files/xfinject.log
 
-# Optional post-dlopen call.
-./xfinjectd -pkg com.example.app -lib /path/to/libxfqtrace.so \
-  -autostart-symbol xfqtrace_configure_file_and_start_async \
-  -autostart-arg /data/data/com.example.app/files/xfqtrace_config.json
+# Optional post-dlopen call into the payload.
+./xfinjectd -pkg com.example.app -lib /path/to/libfoo.so \
+  -autostart-symbol payload_init \
+  -autostart-arg /data/data/com.example.app/files/payload_config.json
 ```
 
 | flag | meaning |
 |------|---------|
 | `-lib` | payload path, repeatable, load order preserved. `/src:dest` keeps a stable staged name |
 | `-app-file` | copy a companion file into `files/` before launch |
-| `-vma-hide` | `auto` (default) / `always` / `never` |
 | `-log-file` | append plain logs; terminal output stays |
 | `-logcat` / `-logtag` | stream the child's logcat after dlopen |
 
-JSON request (`-request`) accepts the same fields plus `process_name` /
-`vma_hide`. See `examples/request.json`.
+JSON request (`-request`) accepts the same fields plus `process_name`. See
+`examples/request.json`.
 
 `xmake run --pkg=... --lib=a.so,b.so` pushes injector + payloads, runs under
 `su`, then removes the device copies.
@@ -308,7 +279,6 @@ JSON request (`-request`) accepts the same fields plus `process_name` /
 
 ```
 [+] xfinject start package=com.example.app payloads=2
-[+] vma_hide mode=auto active=true
 [+] zygote located zygote_pid=1012
 [+] install trap addr=0x7f0b804f18 size=4 cave=...startVm... cave_size=4352
 [+] waiting for stage package=com.example.app zygote_pid=1012 timeout_ms=20000
@@ -327,14 +297,13 @@ bounded poll on an observable mailbox or `/proc` transition.
 
 - **Zygote's `libandroid_runtime.so` `.text`** may keep 8 KB anonymous CoW after
   the trap/restore cycle. App UIDs cannot read zygote maps.
+- **Payload VMAs**: soinfo unlink removes the linker-list entry, but the
+  payload's file-backed mappings remain visible in `/proc/self/maps`.
 - **Payload behaviour** (hooks, files, network). That is payload hygiene.
 - **Page-cache thermal**: the staged `.tmp` existed on disk before `unlinkat`.
   Not observable from a sandboxed app.
-- **Without `xfqtrace-hide`**, soinfo unlink still runs but payload VMAs stay in
-  `/proc/self/maps`.
 
-Root reads bypass the hide filter by design. To confirm the app is blind, inspect
-from a same-UID helper.
+To confirm what the app itself can see, inspect from a same-UID helper.
 
 ---
 

@@ -35,7 +35,7 @@ Fork 自 [Arsylk/gozinject](https://github.com/Arsylk/gozinject)。spawn 路径�
 - 读线程名、信号掩码、cwd、环境变量
 
 它读不了别的进程的 `/proc/<pid>/*`（SELinux + UID 隔离），也读不了内核 ring buffer。
-注入器和可选的 `xfqtrace-hide` KPM 在这个 sandbox 外面。
+注入器在这个 sandbox 外面。
 
 ---
 
@@ -52,7 +52,7 @@ host                                         device (rooted)
                               │                                             │
                               │  1. 从 build.prop 读 API                    │
                               │  2. 解析 app UID                            │
-                              │  3. 清掉上次留下的 xfqtrace-hide 条目       │
+                              │  3. 强制停止目标包                        │
                               │  4. force-stop pkg，等到进程消失            │
                               │  5. 把 payload 拷到 files/.org.chromium.*   │
                               │  6. 解析 setArgV0 + startVm + dlopen        │
@@ -64,8 +64,8 @@ host                                         device (rooted)
                               │ 11. gate=1 → 真正的 setArgV0             │  │
                               │ 12. 按 argv0+uid 接受，否则拒绝          │  ┌┴──────────────────┐
                               │ 13. 按个 gate 每个 payload 的 dlopen     ├──┤ child             │
-                              │ 14. 延迟 soinfo unlink + 藏 VMA          │  │  mmap RW mailbox  │
-                              │ 15. 藏 mailbox VMA，还原 cave            │  │  BR 进 cave stage │
+                              │ 14. 延迟 soinfo unlink                   │  │  mmap RW mailbox  │
+                              │ 15. 还原 cave                            │  │  BR 进 cave stage │
                               │ 16. 退出                                 │  │  status=1 ready   │
                               └──────────────────────────────────────────┘  │  BLR 真 setArgV0  │
                                                                             │  dlopen / unlink  │
@@ -181,36 +181,13 @@ injector 顺着 `next` 走，用暂存路径和 bionic soinfo 里记下的 dlope
 walker 会在一小段 `realpath` 偏移窗口里试，只接受以 `/` 开头的解码，这样不同
 API 的 AOSP 结构漂移能吃下来。
 
-### 6. 藏 `/proc/maps`
-
-可选 `xfqtrace-hide` KPM。`-vma-hide` 是 `auto`（装了就用）、`always`、`never`。
-JSON 的 `hide.mode` 映射到同一组开关（`kpm`/`always`，`none`/`never`）。顶层
-`vma_hide` 优先。
-
-启用时，列出的 VMA 从 `/proc/<pid>/maps` 和 `smaps` 消失，**只对 UID 对得上的
-读者**。root 永远绕过。页还在映射着。
-
-会藏的范围：
-
-- payload 的 3 个 PT_LOAD（`r-xp`、`r--p`、`rw-p`）
-- 碰到 payload 边界的 Bionic guard 页（`---p`）
-- 最后一个 payload 段后面的 `[anon:.bss]`
-- 那 4 KB 匿名 RW mailbox
-
-stage 自己住在还原后的 `startVm` cave 里，没有额外的 RX 映射要藏。卫星 VMA
-发现是不动点：每加一块就扩展边界，所以
-`r-xp ↔ ---p ↔ r--p ↔ ---p ↔ rw-p ↔ [anon:.bss]` 一轮就能收干净。
-
-上次注入留下的 per-UID 条目在 `spawn.Run` 开头清掉，即使这次是
-`-vma-hide=never`。KPM 状态比 injector 进程活得久。
-
-### 7. 文件系统
+### 6. 文件系统
 
 暂存 payload 在 `/data/user/0/<pkg>/files/.org.chromium.<rand>.tmp`。`dlopen`
 之后，**stage** 在子进程里 `unlinkat`，这个 syscall 看起来像 app 自己删文件。
 inode 靠已经 mmap 的段活着。用户的 `-lib` 源文件 stage 不会去打开。
 
-### 8. 注入器二进制
+### 7. 注入器二进制
 
 `./build-xfinject.sh` / `xmake b injector` 用 `-trimpath -ldflags="-s -w"`。
 `xmake run` 推到 `/data/local/tmp/app_process_XXXX`，跑完删掉。
@@ -224,9 +201,9 @@ cmd/xfinjectd/            CLI
 cmd/libxfinject/          c-shared 包装
 api.go, service.go        公开包 xfinject
 internal/spawn            zygote trap、等 child、cloak
-internal/hide             soinfo unlink + KPM maps hide
+internal/hide             soinfo unlink
 internal/shellcode        cave stub / dlopen stage embed
-internal/{logx,procfs,mem,elfx,android,kpm}
+internal/{logx,procfs,mem,elfx,android}
 asm/cave_stub.s           cave stub → internal/shellcode/cave_stub.bin
 asm/stage_dlopen.s        4 KB stage → internal/shellcode/stage_dlopen.bin
 ```
@@ -251,8 +228,7 @@ go test ./... -count=1
 xmake b injector             # dist/injector（同一套 CLI，android/arm64）
 ```
 
-需要 root 设备（`su` / `sx`）。`xfqtrace-hide.kpm` 可选；没有它，soinfo unlink
-和磁盘清理照样跑。root 必须能写 zygote 的 `/proc/<pid>/mem`。
+需要 root 设备（`su` / `sx`）。root 必须能写 zygote 的 `/proc/<pid>/mem`。
 
 ## 用法
 
@@ -262,27 +238,25 @@ xmake b injector             # dist/injector（同一套 CLI，android/arm64）
 ./xfinjectd -pkg com.example.app -lib /path/to/libfoo.so -debug
 ./xfinjectd -pkg com.example.app -lib /path/to/libfoo.so -logcat
 ./xfinjectd -pkg com.example.app -lib /path/to/libfoo.so -logtag MyTag
-./xfinjectd -pkg com.example.app -lib /path/to/libfoo.so -vma-hide=never
 
 # 持久日志写到 app 私有目录。
 ./xfinjectd -pkg com.example.app -lib /path/to/libfoo.so \
   -log-file /data/user/0/com.example.app/files/xfinject.log
 
-# dlopen 之后可选调一个符号。
-./xfinjectd -pkg com.example.app -lib /path/to/libxfqtrace.so \
-  -autostart-symbol xfqtrace_configure_file_and_start_async \
-  -autostart-arg /data/data/com.example.app/files/xfqtrace_config.json
+# dlopen 之后可选调 payload 里的一个符号。
+./xfinjectd -pkg com.example.app -lib /path/to/libfoo.so \
+  -autostart-symbol payload_init \
+  -autostart-arg /data/data/com.example.app/files/payload_config.json
 ```
 
 | 参数 | 含义 |
 |------|------|
 | `-lib` | payload 路径，可重复，顺序保留。`/src:dest` 固定暂存文件名 |
 | `-app-file` | 启动前拷一份伴随文件进 `files/` |
-| `-vma-hide` | `auto`（默认）/ `always` / `never` |
 | `-log-file` | 追加纯文本日志；终端输出还在 |
 | `-logcat` / `-logtag` | dlopen 之后跟子进程 logcat |
 
-JSON 请求（`-request`）吃同一组字段，外加 `process_name` / `vma_hide`。
+JSON 请求（`-request`）吃同一组字段，外加 `process_name`。
 见 `examples/request.json`。
 
 `xmake run --pkg=... --lib=a.so,b.so` 会推 injector 和 payload，用 `su` 跑，然后
@@ -292,7 +266,6 @@ JSON 请求（`-request`）吃同一组字段，外加 `process_name` / `vma_hid
 
 ```
 [+] xfinject start package=com.example.app payloads=2
-[+] vma_hide mode=auto active=true
 [+] zygote located zygote_pid=1012
 [+] install trap addr=0x7f0b804f18 size=4 cave=...startVm... cave_size=4352
 [+] waiting for stage package=com.example.app zygote_pid=1012 timeout_ms=20000
@@ -311,13 +284,13 @@ JSON 请求（`-request`）吃同一组字段，外加 `process_name` / `vma_hid
 
 - **zygote 的 `libandroid_runtime.so` `.text`** 在 trap/还原之后可能留下 8 KB
   匿名 CoW。app UID 读不到 zygote 的 maps。
+- **payload VMA**：soinfo unlink 只摘掉 linker 链表节点，payload 的文件映射还在
+  `/proc/self/maps` 里。
 - **payload 自己的行为**（hook、文件、网络）。那是 payload 的卫生问题。
 - **page cache 热痕迹**：暂存 `.tmp` 在 `unlinkat` 之前在磁盘上存在过。sandbox
   里的 app 观察不到。
-- **没有 `xfqtrace-hide` 时**，soinfo unlink 仍会跑，但 payload VMA 还在
-  `/proc/self/maps` 里。
 
-root 读会按设计绕过 hide。要确认 app 真看不见，得用同 UID 的 helper 去看。
+要确认 app 自己能看到什么，得用同 UID 的 helper 去看。
 
 ---
 

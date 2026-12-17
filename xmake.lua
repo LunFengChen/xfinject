@@ -109,7 +109,6 @@ set_menu({
 		{ nil, "lib", "kv", nil, "Path(s) to library to inject (local); comma-separated, injected in order" },
 		{ nil, "logcat", "k", nil, "Stream child logcat after injection" },
 		{ nil, "logtag", "kv", nil, "Stream child logcat filtered to TAG (raw format); implies --logcat" },
-		{ nil, "vma-hide", "kv", nil, "xfqtrace-hide KPM maps hide: auto (default) | always | never" },
 		{ nil, "autostart-symbol", "kv", nil, "Optional payload symbol to call after dlopen" },
 		{ nil, "autostart-arg", "kv", nil, "Optional string argument for --autostart-symbol" },
 		{ nil, "debug", "k", nil, "Enable debug logging" },
@@ -122,7 +121,6 @@ on_run(function()
 	local local_lib = opt.get("lib")
 	local want_logcat = opt.get("logcat")
 	local want_logtag = opt.get("logtag")
-	local want_vma_hide = opt.get("vma-hide")
 	local want_autostart_symbol = opt.get("autostart-symbol")
 	local want_autostart_arg = opt.get("autostart-arg")
 	local want_debug = opt.get("debug")
@@ -196,7 +194,6 @@ on_run(function()
 	if want_debug then injector_cmd = injector_cmd .. " -debug" end
 	if want_logcat then injector_cmd = injector_cmd .. " -logcat" end
 	if want_logtag then injector_cmd = injector_cmd .. " -logtag " .. want_logtag end
-	if want_vma_hide then injector_cmd = injector_cmd .. " -vma-hide " .. want_vma_hide end
 	if want_autostart_symbol then injector_cmd = injector_cmd .. " -autostart-symbol " .. want_autostart_symbol end
 	if want_autostart_arg then injector_cmd = injector_cmd .. " -autostart-arg " .. want_autostart_arg end
 	table.insert(run_args, '"' .. injector_cmd .. '"')

@@ -171,27 +171,13 @@ func soinfoHandleOffset(pid int, soinfoAddr uint64, handle uint64) int {
 
 // SoinfoHideResult reports what UnlinkSoinfo accomplished for one payload, so the
 // caller can render an accurate terminal status instead of an unconditional
-// "cloaked". VmaActive mirrors whether xfqtrace-hide was in use this run; when
-// false the payload's VMAs are intentionally left visible and VmaRanges/VmaHidden
-// stay zero.
+// "cloaked".
 type SoinfoHideResult struct {
-	Unlinked  bool // soinfo patched out of the linker solist
-	VmaActive bool // xfqtrace-hide KPM active for this run
-	VmaRanges int  // payload VMA ranges discovered
-	VmaHidden int  // ranges successfully hidden (== VmaRanges on full success)
+	Unlinked bool // soinfo patched out of the linker solist
 }
 
-// FullyHidden reports that every discovered payload VMA was hidden. Trivially
-// false when vma_hide is inactive (the payload is then deliberately visible).
-func (r SoinfoHideResult) FullyHidden() bool {
-	return r.VmaActive && r.VmaRanges > 0 && r.VmaHidden == r.VmaRanges
-}
-
-// UnlinkSoinfo finds the payload on the linker's solist, hides every VMA
-// belonging to it (file-backed segments + linker guard pages + [anon:.bss])
-// from the app's UID via xfqtrace-hide, then patches it out of the linked
-// list so dl_iterate_phdr no longer sees it. The returned SoinfoHideResult lets
-// the caller report honestly whether hiding fully succeeded; a returned error is
+// UnlinkSoinfo finds the payload on the linker's solist and patches it out of
+// the linked list so dl_iterate_phdr no longer sees it. A returned error is
 // a hard failure of the unlink itself (the payload could not be located/patched).
 func pointerInReadableMap(pid int, ptr uint64, maps []procfs.MapRange) bool {
 	if ptr == 0 {
@@ -235,23 +221,20 @@ func readSoinfoNext(pid int, addr uint64, preferred int, maps []procfs.MapRange)
 	return 0, 0, lastErr
 }
 
-func UnlinkSoinfo(pid int, uid int, payloadPath string, apiLevel int) (SoinfoHideResult, error) {
-	return UnlinkSoinfoByHandle(pid, uid, payloadPath, 0, apiLevel)
+func UnlinkSoinfo(pid int, payloadPath string, apiLevel int) (SoinfoHideResult, error) {
+	return UnlinkSoinfoByHandle(pid, payloadPath, 0, apiLevel)
 }
 
 // UnlinkSoinfoByHandle is the same operation as UnlinkSoinfo, but also accepts
 // the exact handle returned by dlopen. Android's bionic returns a stable
 // randomized handle stored inside the soinfo; using it as a second identity
 // source avoids relying solely on private realpath_ offsets.
-func UnlinkSoinfoByHandle(pid int, uid int, payloadPath string, payloadHandle uint64, apiLevel int) (SoinfoHideResult, error) {
-	res := SoinfoHideResult{VmaActive: vmaHideActive}
+func UnlinkSoinfoByHandle(pid int, payloadPath string, payloadHandle uint64, apiLevel int) (SoinfoHideResult, error) {
+	var res SoinfoHideResult
 	offsets := GetSoinfoOffsets(apiLevel)
 
-	// Hide the VMAs before touching private linker structures.  Maps visibility
-	// is the time-sensitive anti-detection surface; soinfo unlinking is a best
-	// effort cleanup and may fail on OEM/private linker layout drift.
-	HidePayloadVMAs(pid, uid, payloadPath, &res)
-
+	// soinfo unlinking is best-effort cleanup and may fail on OEM/private linker
+	// layout drift.
 	linkerBase, err := procfs.GetModuleBase(pid, "linker64")
 	if err != nil {
 		return res, fmt.Errorf("linker64 base: %w", err)

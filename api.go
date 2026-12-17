@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/LunFengChen/xfinject/internal/android"
-	"github.com/LunFengChen/xfinject/internal/hide"
 	"github.com/LunFengChen/xfinject/internal/logx"
 	"github.com/LunFengChen/xfinject/internal/procfs"
 	"github.com/LunFengChen/xfinject/internal/spawn"
@@ -30,7 +29,6 @@ type Options struct {
 	Debug           bool
 	Logcat          bool
 	LogTags         []string
-	VmaHide         string
 	ForceStop       bool
 	WaitForLaunch   bool
 	WaitTimeout     time.Duration
@@ -112,7 +110,6 @@ func InjectByPackage(pkgName string, libPaths []string) (int, error) {
 	return Run(Options{
 		PackageName: pkgName,
 		LibPaths:    libPaths,
-		VmaHide:     "auto",
 		ForceStop:   true,
 	})
 }
@@ -126,15 +123,11 @@ func Run(opts Options) (int, error) {
 	if len(opts.LibPaths) == 0 {
 		return 0, fmt.Errorf("at least one payload library is required")
 	}
-	if opts.VmaHide == "" {
-		opts.VmaHide = "auto"
-	}
 	if opts.Debug {
 		if err := logx.SetLogLevel("debug"); err != nil {
 			logx.L.Error("set log level", "error", err)
 		}
 	}
-	hide.SetMode(opts.VmaHide)
 
 	logx.L.Info("xfinject start", "package", opts.PackageName, "payloads", len(opts.LibPaths),
 		"process_name", opts.ProcessName)
@@ -224,7 +217,6 @@ func RunCLI(args []string) int {
 	logcat := fs.Bool("logcat", false, "stream logcat for the injected child after dlopen")
 	var logTags stringSlice
 	fs.Var(&logTags, "logtag", "stream logcat filtered to this tag (raw format; repeatable); implies -logcat")
-	vmaHide := fs.String("vma-hide", "auto", "xfqtrace-hide KPM use: auto (on iff xfqtrace-hide KPM is loaded) | always | never")
 	autostartSymbol := fs.String("autostart-symbol", "", "optional payload symbol to call after dlopen(handle), before unlink")
 	autostartArg := fs.String("autostart-arg", "", "optional string argument passed to -autostart-symbol")
 	requestPath := fs.String("request", "", "JSON injection request file (service-mode skeleton)")
@@ -258,7 +250,7 @@ func RunCLI(args []string) int {
 			logx.L.Error("request injection failed", "path", *requestPath, "error", err)
 			return 1
 		}
-		logx.L.Info("request injection complete", "child_pid", result.ChildPID, "backend", result.Backend, "payloads", len(result.Payloads), "kpm", result.KPM)
+		logx.L.Info("request injection complete", "child_pid", result.ChildPID, "backend", result.Backend, "payloads", len(result.Payloads))
 		return 0
 	}
 	if *pkgName == "" || len(libPaths) == 0 {
@@ -273,7 +265,6 @@ func RunCLI(args []string) int {
 		Debug:           *debug,
 		Logcat:          *logcat,
 		LogTags:         []string(logTags),
-		VmaHide:         *vmaHide,
 		ForceStop:       true,
 		AutostartSymbol: *autostartSymbol,
 		AutostartArg:    *autostartArg,

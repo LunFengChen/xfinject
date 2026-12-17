@@ -17,9 +17,7 @@ type MapRange struct {
 	Path   string
 }
 
-// ParseMaps reads and parses /proc/<pid>/maps. Hidden VMAs (via /proc/vma_hide)
-// are transparently filtered out by the kernel; callers see what the target
-// process itself would see in /proc/self/maps.
+// ParseMaps reads and parses /proc/<pid>/maps as the injector's uid sees it.
 func ParseMaps(pid int) ([]MapRange, error) {
 	file, err := os.Open(fmt.Sprintf("/proc/%d/maps", pid))
 	if err != nil {
